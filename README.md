@@ -1,0 +1,96 @@
+# aslan 🦁
+
+Agent-first CLI for Asana. Single-file entry point (`aslan.py`, Python 3
+stdlib only), run as `aslan` once symlinked onto your PATH. Output is plain
+text — one item per line (`<name>  <gid>`), stable and trivial for an agent to
+parse; read commands take `--json` for JSON output.
+
+## Auth — providing the token
+
+aslan authenticates with an Asana **Personal Access Token (PAT)**. Create one
+in Asana: **Settings → Apps → Developer console → Personal access tokens →
+Create new token** (direct link: <https://app.asana.com/0/my-apps>).
+
+Don't paste the raw token into a dotfile or `export` — resolve it from a
+secret manager at runtime instead. Two supported ways:
+
+**Command hook (recommended, manager-agnostic).** Point `$ASANA_PAT_CMD` at
+any command that prints the token to stdout; aslan runs it fresh each call:
+
+```sh
+export ASANA_PAT_CMD="op read op://Private/Asana/token"        # 1Password
+export ASANA_PAT_CMD="pass show asana/pat"                     # pass
+export ASANA_PAT_CMD="vault kv get -field=token secret/asana"  # Vault
+```
+
+**Injected env var.** Let your manager populate `$ASANA_PAT` at exec time —
+e.g. with 1Password, keep a *reference* (not the secret) in an env file and
+run under `op run`:
+
+```sh
+# asana.env — holds a secret reference, not the token
+ASANA_PAT=op://Private/Asana/token
+```
+```sh
+op run --env-file=asana.env -- aslan whoami
+```
+
+Resolution order: `$ASANA_PAT` first, then `$ASANA_PAT_CMD`. The token is
+never written to disk by aslan.
+
+Remember that plain-text tokens on the filesystem are bad for your health.
+
+## Install
+
+```sh
+ln -sfn "$(pwd)/aslan.py" ~/.local/bin/aslan
+aslan whoami
+```
+
+## Configure
+
+Set your workspace once in your shell (required for `my-tasks`, `search`, and
+`digest`). It's a global flag too — `--workspace <gid>` before the subcommand:
+
+```sh
+export ASANA_WORKSPACE=<your-workspace-gid>
+```
+
+| Var                | Default | Meaning                                                        |
+|--------------------|---------|----------------------------------------------------------------|
+| `ASANA_PAT`        | (unset) | token; populate securely at runtime (see Auth)                 |
+| `ASANA_PAT_CMD`    | (unset) | command that prints the token to stdout, used if `ASANA_PAT` is unset |
+| `ASANA_WORKSPACE`  | (unset) | workspace gid; required for `my-tasks` / `search` / `digest`   |
+| `ASANA_USER`       | `me`    | task owner for `my-tasks` / `digest`                           |
+| `ASANA_GOAL_FIELD` | (unset) | custom-field name surfaced inline by `my-tasks` / `task`; off if unset |
+
+## Usage
+
+```sh
+aslan whoami                      # token owner (name, gid, email)
+aslan my-tasks                    # tasks assigned to me
+aslan my-tasks --open             # incomplete only
+aslan task <gid>                  # one task's detail
+aslan done <gid>                  # mark completed (echoes before/after)
+aslan reopen <gid>                # mark not completed
+aslan comment <gid> "text"        # add a comment (story)
+aslan due <gid> 2026-07-01        # set due date (YYYY-MM-DD)
+aslan search "query"              # typeahead task search
+aslan digest                      # recent activity on your assigned tasks (Inbox subset)
+aslan digest --days 2             # tighter look-back window
+aslan digest --comments-only      # human comments only, skip system events
+aslan digest --all                # include completed tasks too
+```
+
+## Notes
+
+- Asana tasks carry no built-in status field beyond the `completed` checkbox,
+  so intermediate status (e.g. "in progress") is usually tracked in comments.
+- `my-tasks` surfaces the custom field named by `ASANA_GOAL_FIELD` inline when
+  the task has one.
+- `digest` aggregates the activity feed of each task assigned to you into one
+  recent-activity view. It is deliberately **not** the Asana Inbox — Asana's
+  API exposes no notifications/Inbox endpoint, so `digest` can't see tasks you
+  only *follow*, @mentions on tasks you aren't assigned, project messages, or
+  read/unread state. It makes one API call per task, so it's scoped to open
+  tasks and a look-back window (`--days`, default 7).

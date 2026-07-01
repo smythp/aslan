@@ -1,0 +1,3 @@
+# No third-party dependencies — Python 3 stdlib only (urllib, json, subprocess).
+# Auth: an Asana PAT, resolved at runtime from $ASANA_PAT, or from the command in
+# $ASANA_PAT_CMD (e.g. `op read op://Private/Asana/token`).
