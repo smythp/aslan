@@ -139,6 +139,14 @@ python3 -m unittest discover -s tests
   It resolves **workspace/org-shared** custom fields only — a project-local goal
   field won't be found by name; use `aslan fields <project>` to get its gid and
   set it with `--field <gid>:<value>`.
+- **Attaching vs. updating a custom field:** Asana lets you *update* a custom
+  field a task already carries, but the API won't *attach* a workspace field to
+  a task that lacks it. So `--goal`/`--field` work when the task already has the
+  field (e.g. mirroring status on tasks the sheet already tagged), but setting a
+  goal on a brand-new bare task returns HTTP 400 ("is not on given object");
+  aslan turns that into a hint. Attach the field once in the Asana UI (or via a
+  project that includes it), then aslan can set it. `create`/`subtask` succeed
+  regardless — only the custom-field write is subject to this.
 - `set` edits an existing task in one PUT. It uses presence, not truthiness, so
   you can explicitly clear: `--assignee ""` unassigns, `--due ""` clears the due
   date, `--notes ""` empties the description. `--name` can't be empty.

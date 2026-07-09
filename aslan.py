@@ -71,6 +71,21 @@ def token():
     return _TOKEN
 
 
+def _error_hint(body):
+    # Turn Asana's opaque "is not on given object" 400 into actionable guidance.
+    # It fires when you set a custom field on a task that doesn't carry it:
+    # Asana updates a field a task already has, but the API won't attach a
+    # workspace field to a task that lacks it — that association is made in the
+    # UI (or via a project that includes the field), after which aslan can set it.
+    if "is not on given object" in body:
+        return ("\nhint: that custom field isn't attached to this task yet. "
+                "Asana can update a field the task already has, but the API "
+                "won't add a workspace field to a task that lacks it — attach it "
+                "once in the Asana UI (or via a project that includes the "
+                "field), then aslan can set it.")
+    return ""
+
+
 def call(method, path, params=None, body=None, soft=False):
     # soft=True: return None on any HTTP/network error instead of exiting, so
     # per-item loops (e.g. digest) can skip a bad item and keep going.
@@ -90,7 +105,8 @@ def call(method, path, params=None, body=None, soft=False):
         if soft:
             return None
         body = e.read().decode(errors="replace")
-        sys.exit(f"error: HTTP {e.code} on {method} {path}\n{body}")
+        sys.exit(f"error: HTTP {e.code} on {method} {path}\n{body}"
+                 + _error_hint(body))
     except (urllib.error.URLError, TimeoutError, socket.timeout) as e:
         if soft:
             return None

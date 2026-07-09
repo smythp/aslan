@@ -200,6 +200,15 @@ class GoalResolver(unittest.TestCase):
                 aslan._goal_custom_field("WS", "Lead the Category")
 
 
+class ErrorHint(unittest.TestCase):
+    def test_hint_on_custom_field_not_attached(self):
+        body = '{"errors":[{"message":"Custom field with ID 1 is not on given object"}]}'
+        self.assertIn("isn't attached", aslan._error_hint(body))
+
+    def test_no_hint_on_other_errors(self):
+        self.assertEqual(aslan._error_hint('{"errors":[{"message":"not found"}]}'), "")
+
+
 class MatchByName(unittest.TestCase):
     def test_exact_wins_over_substring(self):
         items = [{"name": "Goal", "gid": "1"},
