@@ -259,6 +259,16 @@ def _base_body(a):
     return body
 
 
+def _clean_parent(raw):
+    # Shared by `create --parent` and `subtask` so both reject an empty/blank
+    # gid with the same clear local error instead of POSTing to /tasks//subtasks
+    # and surfacing an opaque Asana 404.
+    parent = (raw or "").strip()
+    if not parent:
+        sys.exit("error: parent needs a task gid (got an empty value).")
+    return parent
+
+
 def _emit_created(a, path, body):
     if a.dry_run:
         # Keep stdout pure JSON when --json is set so a client can parse the
@@ -284,9 +294,7 @@ def _emit_created(a, path, body):
 def cmd_create(a):
     body = _base_body(a)
     if a.parent is not None:
-        parent = a.parent.strip()
-        if not parent:
-            sys.exit("error: --parent needs a task gid (got an empty value).")
+        parent = _clean_parent(a.parent)
         # A subtask inherits its parent's workspace, so --workspace isn't
         # required here; projects can't be set through the subtasks endpoint.
         if a.project:
@@ -302,7 +310,8 @@ def cmd_create(a):
 
 
 def cmd_subtask(a):
-    _emit_created(a, f"/tasks/{a.parent}/subtasks", _base_body(a))
+    parent = _clean_parent(a.parent)
+    _emit_created(a, f"/tasks/{parent}/subtasks", _base_body(a))
 
 
 def cmd_search(a):
