@@ -352,9 +352,11 @@ def _typeahead(workspace, rtype, query, count=20, opt_fields="name"):
 
 
 def _looks_like_gid(s):
-    # Asana gids are numeric strings; a person/project name won't be all digits,
-    # so an all-digit value is treated as a gid and skips name resolution.
-    return s.isdigit()
+    # Asana gids are ASCII numeric strings; an all-ASCII-digit value is treated
+    # as a gid and skips name resolution. The isascii() guard matters because
+    # str.isdigit() is also true for non-ASCII digits (e.g. fullwidth forms),
+    # which should be resolved as names, not sent as gids.
+    return s.isascii() and s.isdigit()
 
 
 def _pick_one(matches, query, kind):
@@ -372,8 +374,10 @@ def _pick_one(matches, query, kind):
     if not exact and len(matches) == 1:
         return matches[0]["gid"]
     pool = exact or matches
-    opts = ", ".join(f"{m.get('name','')} ({m['gid']})" for m in pool[:10])
-    sys.exit(f"error: {query!r} is ambiguous for {kind} — matches {opts}. "
+    shown = pool[:10]
+    opts = ", ".join(f"{(m.get('name') or '')} ({m['gid']})" for m in shown)
+    more = f" (+{len(pool) - len(shown)} more)" if len(pool) > len(shown) else ""
+    sys.exit(f"error: {query!r} is ambiguous for {kind} — matches {opts}{more}. "
              f"Pass a gid to disambiguate.")
 
 
@@ -800,7 +804,7 @@ def build_parser():
                     help="assignee gid, 'me', or a user name to resolve "
                          "(default: unassigned)")
     cr.add_argument("--due", metavar="YYYY-MM-DD", help="due date")
-    cr.add_argument("--project", action="append", metavar="GID",
+    cr.add_argument("--project", action="append", metavar="GID|NAME",
                     help="add to a project by gid or name (repeatable); "
                          "top-level tasks only")
     cr.add_argument("--parent", metavar="GID",

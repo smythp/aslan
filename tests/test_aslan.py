@@ -206,9 +206,24 @@ class ResolveNames(unittest.TestCase):
         for s in ("Dana", "12a", "", "me"):
             self.assertFalse(aslan._looks_like_gid(s))
 
-    def test_pick_one_single(self):
+    def test_looks_like_gid_ascii_only(self):
+        # Fullwidth digits are str.isdigit() True but must NOT be taken as a gid.
+        self.assertFalse(aslan._looks_like_gid("２０２６"))
+
+    def test_pick_one_single_exact(self):
         self.assertEqual(
             aslan._pick_one([{"gid": "1", "name": "X"}], "x", "user"), "1")
+
+    def test_pick_one_lone_fuzzy_candidate(self):
+        # A single non-exact candidate is still taken.
+        self.assertEqual(
+            aslan._pick_one([{"gid": "1", "name": "Dana"}], "Dan", "user"), "1")
+
+    def test_pick_one_ambiguous_truncates_with_marker(self):
+        ms = [{"gid": str(i), "name": f"Dana {i}"} for i in range(12)]
+        with self.assertRaises(SystemExit) as cm:
+            aslan._pick_one(ms, "Dana", "user")
+        self.assertIn("more", str(cm.exception))
 
     def test_pick_one_exact_among_many(self):
         ms = [{"gid": "1", "name": "Dana"}, {"gid": "2", "name": "Dana Scully"}]
@@ -388,7 +403,9 @@ class Requests(unittest.TestCase):
 
 
 class DryRunOffline(unittest.TestCase):
-    """Dry-run must never hit the network (except --goal, which must resolve)."""
+    """Dry-run never WRITES. It stays offline too, except where it must resolve
+    a name to a gid (--goal, or a name given to --assignee/--project) — those
+    perform a read, never a write."""
 
     def _boom(self, *a, **k):
         raise AssertionError("network called during dry-run")
@@ -440,6 +457,19 @@ class DryRunOffline(unittest.TestCase):
                       make_args(name="T", workspace="WS",
                                 goal="Lead the Category", dry_run=True, json=True))
         self.assertEqual(json.loads(out)["data"]["custom_fields"], {"F": "O1"})
+
+    def test_create_dry_run_assignee_name_resolves_but_no_write(self):
+        # A name given to --assignee resolves via typeahead (read) during
+        # dry-run, but must not POST.
+        import json
+        with mock.patch.multiple(
+                aslan,
+                _typeahead=lambda *a, **k: [{"gid": "U9", "name": "Dana"}],
+                call=self._boom):
+            out = run(aslan.cmd_create,
+                      make_args(name="T", workspace="WS", assignee="Dana",
+                                dry_run=True, json=True))
+        self.assertEqual(json.loads(out)["data"]["assignee"], "U9")
 
 
 class ReadCommands(unittest.TestCase):
