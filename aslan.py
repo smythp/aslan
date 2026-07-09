@@ -293,6 +293,7 @@ def _emit_created(a, path, body):
 
 def cmd_create(a):
     body = _base_body(a)
+    _apply_goal(a, body)
     if a.parent is not None:
         parent = _clean_parent(a.parent)
         # A subtask inherits its parent's workspace, so --workspace isn't
@@ -311,14 +312,22 @@ def cmd_create(a):
 
 def cmd_subtask(a):
     parent = _clean_parent(a.parent)
-    _emit_created(a, f"/tasks/{parent}/subtasks", _base_body(a))
+    body = _base_body(a)
+    _apply_goal(a, body)
+    _emit_created(a, f"/tasks/{parent}/subtasks", body)
+
+
+def _typeahead(workspace, rtype, query, count=20, opt_fields="name"):
+    # Asana's typeahead resolver — the primitive behind name->gid lookups for
+    # tasks (search), projects, and users.
+    return call("GET", f"/workspaces/{workspace}/typeahead",
+                {"resource_type": rtype, "query": query,
+                 "opt_fields": opt_fields, "count": count})["data"]
 
 
 def cmd_search(a):
     require_workspace(a)
-    params = {"resource_type": "task", "query": a.query,
-              "opt_fields": "name", "count": 20}
-    data = call("GET", f"/workspaces/{a.workspace}/typeahead", params)["data"]
+    data = _typeahead(a.workspace, "task", a.query)
     if a.json:
         print(json.dumps(data, indent=2))
         return
@@ -327,6 +336,243 @@ def cmd_search(a):
         return
     for t in data:
         print(f"{t.get('name','')}  {t['gid']}")
+
+
+# Custom-field definition fields we request when resolving/listing fields.
+_CF_FIELDS = ("name", "resource_subtype", "type",
+              "enum_options.name", "enum_options.gid", "enum_options.enabled")
+
+
+def _ws_custom_fields(workspace):
+    return _paged(f"/workspaces/{workspace}/custom_fields",
+                  {"opt_fields": ",".join(_CF_FIELDS)}) or []
+
+
+def _resolve_goal_field(workspace):
+    # Find the workspace custom field whose name matches $ASANA_GOAL_FIELD.
+    if not GOAL_FIELD_HINT:
+        sys.exit("error: --goal needs $ASANA_GOAL_FIELD set to the goal "
+                 "custom-field's name.")
+    matches = [f for f in _ws_custom_fields(workspace)
+               if GOAL_FIELD_HINT.lower() in (f.get("name") or "").lower()]
+    if not matches:
+        sys.exit(f"error: no custom field matching $ASANA_GOAL_FIELD "
+                 f"({GOAL_FIELD_HINT!r}) in this workspace.")
+    if len(matches) > 1:
+        names = ", ".join(f"{f.get('name','')} ({f['gid']})" for f in matches)
+        sys.exit(f"error: $ASANA_GOAL_FIELD ({GOAL_FIELD_HINT!r}) is ambiguous — "
+                 f"matches {names}. Set it to a more specific name.")
+    return matches[0]
+
+
+def _goal_custom_field(workspace, value):
+    # Resolve a human goal VALUE to Asana's {field_gid: option_gid} shape.
+    # For enum fields VALUE is matched to an option NAME (exact, then substring);
+    # text/number/date fields pass the raw string through.
+    field = _resolve_goal_field(workspace)
+    gid = field["gid"]
+    subtype = field.get("resource_subtype") or field.get("type")
+    if subtype in ("enum", "multi_enum"):
+        opts = [o for o in (field.get("enum_options") or [])
+                if o.get("enabled") is not False]
+        v = value.strip().lower()
+        chosen = [o for o in opts if (o.get("name") or "").strip().lower() == v]
+        if not chosen:
+            chosen = [o for o in opts
+                      if v in (o.get("name") or "").strip().lower()]
+        if not chosen:
+            avail = ", ".join(o.get("name", "") for o in opts) or "(none)"
+            sys.exit(f"error: no option matching {value!r} on "
+                     f"'{field.get('name','')}'. Available: {avail}")
+        if len(chosen) > 1:
+            names = ", ".join(o.get("name", "") for o in chosen)
+            sys.exit(f"error: {value!r} matches multiple options on "
+                     f"'{field.get('name','')}': {names}. Be more specific.")
+        opt_gid = chosen[0]["gid"]
+        return {gid: [opt_gid] if subtype == "multi_enum" else opt_gid}
+    return {gid: value}
+
+
+def _apply_goal(a, body):
+    # Merge a --goal value into body["custom_fields"], alongside any --field.
+    if getattr(a, "goal", None) is None:
+        return
+    require_workspace(a)
+    body.setdefault("custom_fields", {}).update(
+        _goal_custom_field(a.workspace, a.goal))
+
+
+def cmd_projects(a):
+    require_workspace(a)
+    if a.query:
+        data = _typeahead(a.workspace, "project", a.query)
+    else:
+        params = {"opt_fields": "name"}
+        if not a.all:
+            params["archived"] = "false"
+        data = _paged(f"/workspaces/{a.workspace}/projects", params)
+    if a.json:
+        print(json.dumps(data, indent=2))
+        return
+    if not data:
+        print("(no projects)")
+        return
+    for p in data:
+        print(f"{p.get('name','')}  {p['gid']}")
+
+
+def cmd_users(a):
+    require_workspace(a)
+    if a.query:
+        data = _typeahead(a.workspace, "user", a.query)
+    else:
+        data = _paged(f"/workspaces/{a.workspace}/users",
+                      {"opt_fields": "name,email"})
+    if a.json:
+        print(json.dumps(data, indent=2))
+        return
+    if not data:
+        print("(no users)")
+        return
+    for u in data:
+        email = u.get("email")
+        print(f"{u.get('name','')}  {u['gid']}" + (f"  {email}" if email else ""))
+
+
+def cmd_fields(a):
+    require_workspace(a)
+    if a.project:
+        of = ",".join("custom_field." + f for f in _CF_FIELDS)
+        settings = _paged(f"/projects/{a.project}/custom_field_settings",
+                          {"opt_fields": of}) or []
+        fields = [s["custom_field"] for s in settings if s.get("custom_field")]
+    else:
+        fields = _ws_custom_fields(a.workspace)
+    if a.json:
+        print(json.dumps(fields, indent=2))
+        return
+    if not fields:
+        print("(no custom fields)")
+        return
+    for f in fields:
+        ftype = f.get("resource_subtype") or f.get("type") or "?"
+        print(f"{f.get('name','')}  {f['gid']}  ({ftype})")
+        for o in f.get("enum_options") or []:
+            if o.get("enabled") is False:
+                continue
+            print(f"  {o.get('name','')}  {o['gid']}")
+
+
+def cmd_subtasks(a):
+    data = _paged(f"/tasks/{a.gid}/subtasks",
+                  {"opt_fields": "name,completed,due_on,assignee.name"})
+    if a.json:
+        print(json.dumps(data, indent=2))
+        return
+    if not data:
+        print("(no subtasks)")
+        return
+    for t in data:
+        mark = "[x]" if t.get("completed") else "[ ]"
+        due = f"  due {t['due_on']}" if t.get("due_on") else ""
+        who = (t.get("assignee") or {}).get("name")
+        tail = f"  ({who})" if who else ""
+        print(f"{mark} {t.get('name','')}  {t['gid']}{due}{tail}")
+
+
+def cmd_comments(a):
+    stories = _paged(f"/tasks/{a.gid}/stories",
+                     {"opt_fields": "created_at,created_by.name,type,"
+                                    "resource_subtype,text"}) or []
+    if not a.all:
+        stories = [s for s in stories if _is_comment(s)]
+    if a.json:
+        print(json.dumps(stories, indent=2))
+        return
+    if not stories:
+        print("(no comments)")
+        return
+    for s in stories:
+        who = (s.get("created_by") or {}).get("name", "?")
+        ts = (s.get("created_at") or "")[:16].replace("T", " ")
+        print(f"{ts}  {who}  {_story_line(s)}")
+
+
+def cmd_delete(a):
+    # dry-run stays fully offline (no lookup), matching create/subtask/set.
+    if a.dry_run:
+        print(f"# dry-run: DELETE /tasks/{a.gid}")
+        return
+    t = _name(a.gid)
+    print(f"task: {t.get('name','')}  {a.gid}")
+    if not a.yes:
+        sys.exit("refusing to delete without --yes. Re-run with --yes to "
+                 "confirm (the task moves to Asana's trash).")
+    call("DELETE", f"/tasks/{a.gid}")
+    print(f"deleted  {t.get('name','')}  {a.gid}")
+
+
+def cmd_set(a):
+    # Update fields on an existing task with one PUT. Uses `is not None` (not
+    # truthiness) so a client can explicitly CLEAR a field: --assignee "" or
+    # --due "" send null; --notes "" sets empty notes.
+    body = {}
+    if a.name is not None:
+        if not a.name.strip():
+            sys.exit("error: --name cannot be empty.")
+        body["name"] = a.name
+    if a.assignee is not None:
+        if a.assignee == "":
+            body["assignee"] = None
+        else:
+            body["assignee"] = ME if a.assignee == "me" else a.assignee
+    if a.notes is not None:
+        body["notes"] = a.notes
+    if a.due is not None:
+        body["due_on"] = None if a.due == "" else _parse_date(a.due)
+    cf = _custom_fields(a.field)
+    if a.goal is not None:
+        require_workspace(a)
+        cf.update(_goal_custom_field(a.workspace, a.goal))
+    if cf:
+        body["custom_fields"] = cf
+    if not body:
+        sys.exit("error: nothing to set — pass at least one of "
+                 "--name/--assignee/--notes/--due/--field/--goal.")
+    if a.dry_run:
+        if a.json:
+            print(json.dumps({"data": body}))
+        else:
+            print(f"# dry-run: PUT /tasks/{a.gid}")
+            print(json.dumps({"data": body}, indent=2))
+        return
+    d = call("PUT", f"/tasks/{a.gid}",
+             params={"opt_fields": "name,permalink_url"}, body=body)["data"]
+    if a.json:
+        print(json.dumps(d, indent=2))
+        return
+    print(f"updated  {d.get('name','')}  {a.gid}  {d.get('permalink_url','')}")
+
+
+def cmd_add_project(a):
+    if a.dry_run:
+        print(f"# dry-run: POST /tasks/{a.gid}/addProject  project={a.project}")
+        return
+    t = _name(a.gid)
+    print(f"task: {t.get('name','')}  {a.gid}")
+    call("POST", f"/tasks/{a.gid}/addProject", body={"project": a.project})
+    print(f"added to project  {a.project}  {a.gid}")
+
+
+def cmd_remove_project(a):
+    if a.dry_run:
+        print(f"# dry-run: POST /tasks/{a.gid}/removeProject  "
+              f"project={a.project}")
+        return
+    t = _name(a.gid)
+    print(f"task: {t.get('name','')}  {a.gid}")
+    call("POST", f"/tasks/{a.gid}/removeProject", body={"project": a.project})
+    print(f"removed from project  {a.project}  {a.gid}")
 
 
 def _cutoff_iso(days):
@@ -450,6 +696,9 @@ def build_parser():
                     help="set a custom field, <field_gid>:<value> (repeatable); "
                          "VALUE is sent as a string (best for text/enum fields; "
                          "for enum fields it's the enum-option gid)")
+    cr.add_argument("--goal", metavar="VALUE",
+                    help="set the $ASANA_GOAL_FIELD custom field by option name "
+                         "(resolved to its gid; needs a workspace)")
     cr.add_argument("--dry-run", action="store_true",
                     help="print the request body instead of sending it")
     cr.add_argument("--json", action="store_true")
@@ -466,6 +715,9 @@ def build_parser():
                     help="set a custom field, <field_gid>:<value> (repeatable); "
                          "VALUE is sent as a string (best for text/enum fields; "
                          "for enum fields it's the enum-option gid)")
+    st.add_argument("--goal", metavar="VALUE",
+                    help="set the $ASANA_GOAL_FIELD custom field by option name "
+                         "(resolved to its gid; needs a workspace)")
     st.add_argument("--dry-run", action="store_true",
                     help="print the request body instead of sending it")
     st.add_argument("--json", action="store_true")
@@ -475,6 +727,84 @@ def build_parser():
     s.add_argument("query")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_search)
+
+    pj = sub.add_parser("projects",
+                        help="list/resolve projects (name -> gid)")
+    pj.add_argument("query", nargs="?",
+                    help="filter by name via typeahead; omit to list all")
+    pj.add_argument("--all", action="store_true",
+                    help="include archived projects (list mode only)")
+    pj.add_argument("--json", action="store_true")
+    pj.set_defaults(fn=cmd_projects)
+
+    us = sub.add_parser("users", help="list/resolve workspace users (name -> gid)")
+    us.add_argument("query", nargs="?",
+                    help="filter by name via typeahead; omit to list all")
+    us.add_argument("--json", action="store_true")
+    us.set_defaults(fn=cmd_users)
+
+    fl = sub.add_parser(
+        "fields",
+        help="list custom fields (+ enum options) in the workspace or a project")
+    fl.add_argument("project", nargs="?",
+                    help="project gid to scope to; omit for workspace fields")
+    fl.add_argument("--json", action="store_true")
+    fl.set_defaults(fn=cmd_fields)
+
+    st2 = sub.add_parser("subtasks", help="list a task's subtasks")
+    st2.add_argument("gid")
+    st2.add_argument("--json", action="store_true")
+    st2.set_defaults(fn=cmd_subtasks)
+
+    cm = sub.add_parser("comments", help="read a task's comments (stories)")
+    cm.add_argument("gid")
+    cm.add_argument("--all", action="store_true",
+                    help="include system events, not just human comments")
+    cm.add_argument("--json", action="store_true")
+    cm.set_defaults(fn=cmd_comments)
+
+    dl = sub.add_parser("delete", help="delete a task (needs --yes to confirm)")
+    dl.add_argument("gid")
+    dl.add_argument("--yes", action="store_true",
+                    help="confirm the deletion (required to actually delete)")
+    dl.add_argument("--dry-run", action="store_true",
+                    help="show what would be deleted, send nothing")
+    dl.set_defaults(fn=cmd_delete)
+
+    se = sub.add_parser(
+        "set",
+        help="update fields on an existing task (name/assignee/notes/due/"
+             "field/goal); \"\" clears assignee or due")
+    se.add_argument("gid")
+    se.add_argument("--name", help="rename the task (cannot be empty)")
+    se.add_argument("--assignee",
+                    help="assignee gid or 'me'; \"\" unassigns")
+    se.add_argument("--notes", help="replace the description; \"\" empties it")
+    se.add_argument("--due", metavar="YYYY-MM-DD", help="due date; \"\" clears it")
+    se.add_argument("--field", action="append", metavar="GID:VALUE",
+                    help="set a custom field, <field_gid>:<value> (repeatable)")
+    se.add_argument("--goal", metavar="VALUE",
+                    help="set the $ASANA_GOAL_FIELD custom field by option name")
+    se.add_argument("--dry-run", action="store_true",
+                    help="print the request body instead of sending it")
+    se.add_argument("--json", action="store_true")
+    se.set_defaults(fn=cmd_set)
+
+    ap = sub.add_parser("add-project",
+                        help="add a task to a project")
+    ap.add_argument("gid", help="task gid")
+    ap.add_argument("project", help="project gid")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="show the call, send nothing")
+    ap.set_defaults(fn=cmd_add_project)
+
+    rp = sub.add_parser("remove-project",
+                        help="remove a task from a project")
+    rp.add_argument("gid", help="task gid")
+    rp.add_argument("project", help="project gid")
+    rp.add_argument("--dry-run", action="store_true",
+                    help="show the call, send nothing")
+    rp.set_defaults(fn=cmd_remove_project)
 
     dg = sub.add_parser(
         "digest",

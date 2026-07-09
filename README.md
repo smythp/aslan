@@ -77,15 +77,44 @@ aslan create "name" --parent <gid>                   # create as a subtask
 aslan subtask <parent-gid> "name" # create a subtask under a parent
 aslan create "name" --dry-run     # print the request body, send nothing
 aslan create "name" --field <field-gid>:<value>      # set a custom field
+aslan create "name" --goal "Lead the Category"       # set the goal field by name
+aslan subtasks <gid>              # list a task's subtasks
+aslan set <gid> --name "new" --assignee me --due 2026-07-20   # edit an existing task
+aslan set <gid> --assignee ""     # clear a field ("" unassigns; --due "" clears due)
+aslan set <gid> --goal "Campaigns"                   # set the goal field on a task
+aslan delete <gid> --yes          # delete a task (--yes required; --dry-run to preview)
+aslan add-project <gid> <proj>    # add a task to a project
+aslan remove-project <gid> <proj> # remove a task from a project
 aslan done <gid>                  # mark completed (echoes before/after)
 aslan reopen <gid>                # mark not completed
 aslan comment <gid> "text"        # add a comment (story)
+aslan comments <gid>              # read a task's comments (--all for system events)
 aslan due <gid> 2026-07-01        # set due date (YYYY-MM-DD)
 aslan search "query"              # typeahead task search
+
+# Resolve names to gids (creates need gids for --project/--assignee/--field):
+aslan projects                    # list projects (name -> gid); "query" to filter
+aslan users "patrick"             # find users (name -> gid, email)
+aslan fields                      # workspace custom fields + enum options (+ gids)
+aslan fields <project-gid>        # custom fields attached to a project
+
 aslan digest                      # recent activity on your assigned tasks (Inbox subset)
 aslan digest --days 2             # tighter look-back window
 aslan digest --comments-only      # human comments only, skip system events
 aslan digest --all                # include completed tasks too
+```
+
+Every write command (`create`, `subtask`, `set`, `delete`, `add-project`,
+`remove-project`) takes `--dry-run` to print exactly what it would send without
+touching Asana. `--dry-run` is fully offline (no network) except when combined
+with `--goal`, which must read the field definitions to resolve the option name.
+
+## Tests
+
+Stdlib `unittest`, no network or token needed:
+
+```sh
+python3 -m unittest discover -s tests
 ```
 
 ## Notes
@@ -97,10 +126,21 @@ aslan digest --all                # include completed tasks too
   the same subtask path. Both default to **unassigned** — pass `--assignee me`
   (or a user gid) to assign. `--dry-run` prints the request body and sends
   nothing, so an agent can preview a write before committing to it.
-- `--field <field-gid>:<value>` sets a custom field. For **enum** fields the
-  value must be the enum-option gid, not the visible label — resolve it once
-  via `GET /custom_fields/<gid>` (a friendly name-based `--goal` is a planned
-  follow-up).
+- `--field <field-gid>:<value>` sets a custom field by raw gid. For **enum**
+  fields the value must be the enum-option gid, not the visible label — run
+  `aslan fields` to list fields and their option gids.
+- `--goal "value"` is the friendly path for the field named by
+  `$ASANA_GOAL_FIELD`: it resolves the field by name and matches your value to
+  an option **name** (exact, then case-insensitive substring), erroring with the
+  list of valid options if there's no unique match. Works on `create`,
+  `subtask`, and `set`, and needs a workspace. Multi-select (`multi_enum`) goal
+  fields are handled automatically.
+- `set` edits an existing task in one PUT. It uses presence, not truthiness, so
+  you can explicitly clear: `--assignee ""` unassigns, `--due ""` clears the due
+  date, `--notes ""` empties the description. `--name` can't be empty.
+- `delete` refuses to run without `--yes` (the task moves to Asana's trash).
+- `projects`, `users`, and `fields` exist so an agent can resolve human names to
+  the gids that `create`/`set` need for `--project`, `--assignee`, and `--field`.
 - `my-tasks` surfaces the custom field named by `ASANA_GOAL_FIELD` inline when
   the task has one.
 - `digest` aggregates the activity feed of each task assigned to you into one
