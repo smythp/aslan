@@ -242,13 +242,15 @@ def cmd_due(a):
 
 
 def _base_body(a):
-    # Fields common to a new task and a new subtask. Omit anything unset so we
-    # never send an empty string where Asana wants the field absent.
+    # Fields common to a new task and a new subtask. Anything the user didn't
+    # set is dropped so we never send a field Asana should treat as absent.
     body = {"name": a.name}
-    if a.notes is not None:
+    if a.notes:
         body["notes"] = a.notes
     if a.assignee:
-        body["assignee"] = a.assignee
+        # Route "me" through ME so $ASANA_USER can retarget it, matching
+        # my-tasks/digest; any other value is a user gid passed through.
+        body["assignee"] = ME if a.assignee == "me" else a.assignee
     if a.due:
         body["due_on"] = _parse_date(a.due)
     cf = _custom_fields(a.field)
@@ -259,8 +261,13 @@ def _base_body(a):
 
 def _emit_created(a, path, body):
     if a.dry_run:
-        print(f"# dry-run: POST {path}")
-        print(json.dumps({"data": body}, indent=2))
+        # Keep stdout pure JSON when --json is set so a client can parse the
+        # preview; otherwise show a human-friendly commented, indented body.
+        if a.json:
+            print(json.dumps({"data": body}))
+        else:
+            print(f"# dry-run: POST {path}")
+            print(json.dumps({"data": body}, indent=2))
         return
     d = call("POST", path,
              params={"opt_fields": "name,permalink_url,parent.name"},
@@ -276,13 +283,16 @@ def _emit_created(a, path, body):
 
 def cmd_create(a):
     body = _base_body(a)
-    if a.parent:
+    if a.parent is not None:
+        parent = a.parent.strip()
+        if not parent:
+            sys.exit("error: --parent needs a task gid (got an empty value).")
         # A subtask inherits its parent's workspace, so --workspace isn't
         # required here; projects can't be set through the subtasks endpoint.
         if a.project:
             sys.exit("error: --parent and --project are mutually exclusive "
                      "(a subtask inherits its parent's project context).")
-        _emit_created(a, f"/tasks/{a.parent}/subtasks", body)
+        _emit_created(a, f"/tasks/{parent}/subtasks", body)
         return
     require_workspace(a)
     body["workspace"] = a.workspace
@@ -429,7 +439,8 @@ def build_parser():
                     help="create as a subtask of this parent task gid")
     cr.add_argument("--field", action="append", metavar="GID:VALUE",
                     help="set a custom field, <field_gid>:<value> (repeatable); "
-                         "for enum fields VALUE is the enum-option gid")
+                         "VALUE is sent as a string (best for text/enum fields; "
+                         "for enum fields it's the enum-option gid)")
     cr.add_argument("--dry-run", action="store_true",
                     help="print the request body instead of sending it")
     cr.add_argument("--json", action="store_true")
@@ -443,7 +454,9 @@ def build_parser():
                     help="assignee gid or 'me' (default: unassigned)")
     st.add_argument("--due", metavar="YYYY-MM-DD", help="due date")
     st.add_argument("--field", action="append", metavar="GID:VALUE",
-                    help="set a custom field, <field_gid>:<value> (repeatable)")
+                    help="set a custom field, <field_gid>:<value> (repeatable); "
+                         "VALUE is sent as a string (best for text/enum fields; "
+                         "for enum fields it's the enum-option gid)")
     st.add_argument("--dry-run", action="store_true",
                     help="print the request body instead of sending it")
     st.add_argument("--json", action="store_true")
