@@ -128,6 +128,27 @@ def require_workspace(a):
                  "--workspace <gid> before the subcommand.")
 
 
+def _parse_date(s):
+    # strptime is strict: rejects 20260701, ISO week-dates, etc.
+    try:
+        return datetime.datetime.strptime(s, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        sys.exit("error: date must be YYYY-MM-DD")
+
+
+def _custom_fields(pairs):
+    # Parse repeated --field <gid>:<value> into Asana's {gid: value} map.
+    # partition on the FIRST colon so text values may themselves contain colons.
+    # For enum fields the value must be the enum-option gid, not its label.
+    out = {}
+    for p in pairs or []:
+        gid, sep, val = p.partition(":")
+        if not sep or not gid.strip():
+            sys.exit(f"error: --field must be <field_gid>:<value>, got {p!r}")
+        out[gid.strip()] = val
+    return out
+
+
 def goal_of(task):
     for cf in task.get("custom_fields") or []:
         if GOAL_FIELD_HINT and GOAL_FIELD_HINT.lower() in (cf.get("name") or "").lower():
@@ -213,16 +234,65 @@ def cmd_comment(a):
 
 
 def cmd_due(a):
-    try:
-        # strptime is strict: rejects 20260701, ISO week-dates, etc.
-        parsed = datetime.datetime.strptime(a.date, "%Y-%m-%d").date()
-    except ValueError:
-        sys.exit("error: date must be YYYY-MM-DD")
-    iso = parsed.isoformat()
+    iso = _parse_date(a.date)
     before = call("GET", f"/tasks/{a.gid}", {"opt_fields": "name,due_on"})["data"]
     print(f"before: {before.get('name','')}  {a.gid}  due {before.get('due_on') or '-'}")
     call("PUT", f"/tasks/{a.gid}", body={"due_on": iso})
     print(f"after:  {before.get('name','')}  {a.gid}  due {iso}")
+
+
+def _base_body(a):
+    # Fields common to a new task and a new subtask. Omit anything unset so we
+    # never send an empty string where Asana wants the field absent.
+    body = {"name": a.name}
+    if a.notes is not None:
+        body["notes"] = a.notes
+    if a.assignee:
+        body["assignee"] = a.assignee
+    if a.due:
+        body["due_on"] = _parse_date(a.due)
+    cf = _custom_fields(a.field)
+    if cf:
+        body["custom_fields"] = cf
+    return body
+
+
+def _emit_created(a, path, body):
+    if a.dry_run:
+        print(f"# dry-run: POST {path}")
+        print(json.dumps({"data": body}, indent=2))
+        return
+    d = call("POST", path,
+             params={"opt_fields": "name,permalink_url,parent.name"},
+             body=body)["data"]
+    if a.json:
+        print(json.dumps(d, indent=2))
+        return
+    parent = (d.get("parent") or {}).get("name")
+    tail = f"  (subtask of {parent})" if parent else ""
+    print(f"created  {d.get('name','')}  {d['gid']}  "
+          f"{d.get('permalink_url','')}{tail}")
+
+
+def cmd_create(a):
+    body = _base_body(a)
+    if a.parent:
+        # A subtask inherits its parent's workspace, so --workspace isn't
+        # required here; projects can't be set through the subtasks endpoint.
+        if a.project:
+            sys.exit("error: --parent and --project are mutually exclusive "
+                     "(a subtask inherits its parent's project context).")
+        _emit_created(a, f"/tasks/{a.parent}/subtasks", body)
+        return
+    require_workspace(a)
+    body["workspace"] = a.workspace
+    if a.project:
+        body["projects"] = a.project
+    _emit_created(a, "/tasks", body)
+
+
+def cmd_subtask(a):
+    _emit_created(a, f"/tasks/{a.parent}/subtasks", _base_body(a))
 
 
 def cmd_search(a):
@@ -344,6 +414,40 @@ def build_parser():
     du.add_argument("gid")
     du.add_argument("date", help="due date, YYYY-MM-DD")
     du.set_defaults(fn=cmd_due)
+
+    cr = sub.add_parser(
+        "create",
+        help="create a task (top-level, or a subtask with --parent)")
+    cr.add_argument("name")
+    cr.add_argument("--notes", help="task description/notes")
+    cr.add_argument("--assignee",
+                    help="assignee gid or 'me' (default: unassigned)")
+    cr.add_argument("--due", metavar="YYYY-MM-DD", help="due date")
+    cr.add_argument("--project", action="append", metavar="GID",
+                    help="add to a project (repeatable); top-level tasks only")
+    cr.add_argument("--parent", metavar="GID",
+                    help="create as a subtask of this parent task gid")
+    cr.add_argument("--field", action="append", metavar="GID:VALUE",
+                    help="set a custom field, <field_gid>:<value> (repeatable); "
+                         "for enum fields VALUE is the enum-option gid")
+    cr.add_argument("--dry-run", action="store_true",
+                    help="print the request body instead of sending it")
+    cr.add_argument("--json", action="store_true")
+    cr.set_defaults(fn=cmd_create)
+
+    st = sub.add_parser("subtask", help="create a subtask under a parent task")
+    st.add_argument("parent", help="parent task gid")
+    st.add_argument("name")
+    st.add_argument("--notes", help="task description/notes")
+    st.add_argument("--assignee",
+                    help="assignee gid or 'me' (default: unassigned)")
+    st.add_argument("--due", metavar="YYYY-MM-DD", help="due date")
+    st.add_argument("--field", action="append", metavar="GID:VALUE",
+                    help="set a custom field, <field_gid>:<value> (repeatable)")
+    st.add_argument("--dry-run", action="store_true",
+                    help="print the request body instead of sending it")
+    st.add_argument("--json", action="store_true")
+    st.set_defaults(fn=cmd_subtask)
 
     s = sub.add_parser("search", help="typeahead task search in the workspace")
     s.add_argument("query")

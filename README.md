@@ -71,6 +71,12 @@ aslan whoami                      # token owner (name, gid, email)
 aslan my-tasks                    # tasks assigned to me
 aslan my-tasks --open             # incomplete only
 aslan task <gid>                  # one task's detail
+aslan create "name"               # create a top-level task (unassigned)
+aslan create "name" --assignee me --due 2026-07-15   # assign + due date
+aslan create "name" --parent <gid>                   # create as a subtask
+aslan subtask <parent-gid> "name" # create a subtask under a parent
+aslan create "name" --dry-run     # print the request body, send nothing
+aslan create "name" --field <field-gid>:<value>      # set a custom field
 aslan done <gid>                  # mark completed (echoes before/after)
 aslan reopen <gid>                # mark not completed
 aslan comment <gid> "text"        # add a comment (story)
@@ -86,6 +92,15 @@ aslan digest --all                # include completed tasks too
 
 - Asana tasks carry no built-in status field beyond the `completed` checkbox,
   so intermediate status (e.g. "in progress") is usually tracked in comments.
+- `create` makes a top-level task in `$ASANA_WORKSPACE` (or the subtask
+  endpoint when `--parent` is given); `subtask` is the ergonomic front door for
+  the same subtask path. Both default to **unassigned** — pass `--assignee me`
+  (or a user gid) to assign. `--dry-run` prints the request body and sends
+  nothing, so an agent can preview a write before committing to it.
+- `--field <field-gid>:<value>` sets a custom field. For **enum** fields the
+  value must be the enum-option gid, not the visible label — resolve it once
+  via `GET /custom_fields/<gid>` (a friendly name-based `--goal` is a planned
+  follow-up).
 - `my-tasks` surfaces the custom field named by `ASANA_GOAL_FIELD` inline when
   the task has one.
 - `digest` aggregates the activity feed of each task assigned to you into one
