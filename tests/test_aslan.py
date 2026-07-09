@@ -223,7 +223,9 @@ class ResolveNames(unittest.TestCase):
         ms = [{"gid": str(i), "name": f"Dana {i}"} for i in range(12)]
         with self.assertRaises(SystemExit) as cm:
             aslan._pick_one(ms, "Dana", "user")
-        self.assertIn("more", str(cm.exception))
+        msg = str(cm.exception)
+        self.assertIn("(+2 more)", msg)      # 12 candidates, 10 shown
+        self.assertEqual(msg.count("("), 11)  # 10 candidate gids + the marker
 
     def test_pick_one_exact_among_many(self):
         ms = [{"gid": "1", "name": "Dana"}, {"gid": "2", "name": "Dana Scully"}]
