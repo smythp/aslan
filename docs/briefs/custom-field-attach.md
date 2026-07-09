@@ -1,5 +1,6 @@
 # Brief: attach a workspace custom field to a bare task
 
+**SKEIN:** brief-20260709-2baq
 **Status:** deferred (captured 2026-07-09). No work planned yet.
 **Area:** aslan `--goal` / `--field` on `create`, `subtask`, `set`.
 
