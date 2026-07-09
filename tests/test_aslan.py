@@ -159,6 +159,33 @@ class GoalResolver(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 aslan._goal_custom_field("WS", "Lead the Category")
 
+    def test_field_exact_match_wins_over_substring(self):
+        f_goal = {"gid": "G", "name": "Goal", "resource_subtype": "enum",
+                  "enum_options": [{"gid": "O", "name": "X", "enabled": True}]}
+        f_status = {"gid": "S", "name": "Goal Status", "resource_subtype": "enum",
+                    "enum_options": [{"gid": "O", "name": "X", "enabled": True}]}
+        with self._patch([f_goal, f_status], hint="Goal"):
+            self.assertEqual(aslan._goal_custom_field("WS", "X"), {"G": "O"})
+
+    def test_empty_value_rejected(self):
+        with self._patch([ENUM_FIELD]):
+            with self.assertRaises(SystemExit):
+                aslan._goal_custom_field("WS", "  ")
+
+    def test_date_field_shape(self):
+        f = {"gid": "D", "name": "Marketing Goal Date",
+             "resource_subtype": "date"}
+        with self._patch([f]):
+            self.assertEqual(aslan._goal_custom_field("WS", "2026-07-09"),
+                             {"D": {"date": "2026-07-09"}})
+
+    def test_number_field_shape(self):
+        f = {"gid": "N", "name": "Marketing Goal Num",
+             "resource_subtype": "number"}
+        with self._patch([f]):
+            self.assertEqual(aslan._goal_custom_field("WS", "42"), {"N": 42})
+            self.assertEqual(aslan._goal_custom_field("WS", "1.5"), {"N": 1.5})
+
 
 class Requests(unittest.TestCase):
     def setUp(self):
@@ -228,6 +255,18 @@ class Requests(unittest.TestCase):
         self.assertEqual((method, path), ("POST", "/tasks/G/addProject"))
         self.assertEqual(body, {"project": "P"})
 
+    def test_set_clear_only_body_survives_guard(self):
+        # A clear-only edit ({"assignee": None}) must not trip "nothing to set".
+        aslan.cmd_set(make_args(gid="G", assignee=""))
+        method, path, _params, body = self.calls[-1]
+        self.assertEqual((method, path), ("PUT", "/tasks/G"))
+        self.assertEqual(body, {"assignee": None})
+
+    def test_delete_without_yes_makes_no_call(self):
+        with self.assertRaises(SystemExit):
+            aslan.cmd_delete(make_args(gid="G", yes=False))
+        self.assertEqual(self.calls, [])  # refused before any network
+
 
 class DryRunOffline(unittest.TestCase):
     """Dry-run must never hit the network (except --goal, which must resolve)."""
@@ -258,8 +297,83 @@ class DryRunOffline(unittest.TestCase):
             out = run(aslan.cmd_set, make_args(gid="G", name="R", dry_run=True))
         self.assertIn("PUT /tasks/G", out)
 
+    def test_addproject_dry_run_no_network(self):
+        with mock.patch.object(aslan, "call", self._boom):
+            out = run(aslan.cmd_add_project,
+                      make_args(gid="G", project="P", dry_run=True))
+        self.assertIn("addProject", out)
+
+    def test_removeproject_dry_run_no_network(self):
+        with mock.patch.object(aslan, "call", self._boom):
+            out = run(aslan.cmd_remove_project,
+                      make_args(gid="G", project="P", dry_run=True))
+        self.assertIn("removeProject", out)
+
+    def test_create_dry_run_goal_resolves_but_no_write(self):
+        # The documented exception: --dry-run --goal READS field defs to resolve
+        # (via _paged) but must not POST (call stays boom).
+        import json
+        with mock.patch.multiple(aslan,
+                                 _paged=lambda *a, **k: [ENUM_FIELD],
+                                 GOAL_FIELD_HINT="Marketing Goal",
+                                 call=self._boom):
+            out = run(aslan.cmd_create,
+                      make_args(name="T", workspace="WS",
+                                goal="Lead the Category", dry_run=True, json=True))
+        self.assertEqual(json.loads(out)["data"]["custom_fields"], {"F": "O1"})
+
+
+class ReadCommands(unittest.TestCase):
+    """Behavioral coverage for the resolver/read commands (list mode)."""
+
+    def _run(self, fn, args, paged_return):
+        with mock.patch.object(aslan, "_paged", lambda *a, **k: paged_return):
+            return run(fn, args)
+
+    def test_fields_lists_options_and_skips_disabled(self):
+        out = self._run(aslan.cmd_fields, make_args(project=None), [ENUM_FIELD])
+        self.assertIn("Lead the Category", out)
+        self.assertIn("O1", out)
+        self.assertNotIn("Retired One", out)  # enabled is False
+
+    def test_projects_empty_sentinel(self):
+        out = self._run(aslan.cmd_projects, make_args(query=None), [])
+        self.assertIn("(no projects)", out)
+
+    def test_users_email_optional(self):
+        out = self._run(aslan.cmd_users, make_args(query=None),
+                        [{"gid": "U", "name": "Dana"}])
+        self.assertIn("Dana", out)
+        self.assertIn("U", out)
+
+    def test_subtasks_render(self):
+        out = self._run(aslan.cmd_subtasks, make_args(gid="G"),
+                        [{"gid": "S", "name": "Sub", "completed": False}])
+        self.assertIn("[ ] Sub", out)
+        self.assertIn("S", out)
+
+    def test_comments_filters_system_events(self):
+        stories = [
+            {"resource_subtype": "comment_added", "text": "real comment",
+             "created_by": {"name": "Dana"},
+             "created_at": "2026-01-01T00:00:00.000Z"},
+            {"resource_subtype": "due_date_changed", "text": "",
+             "created_by": {"name": "Sysbot"},
+             "created_at": "2026-01-01T00:00:00.000Z"},
+        ]
+        out = self._run(aslan.cmd_comments, make_args(gid="G", all=False), stories)
+        self.assertIn("real comment", out)
+        self.assertNotIn("Sysbot", out)
+
 
 class ParserWiring(unittest.TestCase):
+    def test_empty_string_assignee_delivered(self):
+        # The set clear-semantics depend on argparse delivering "" vs None.
+        ns = aslan.build_parser().parse_args(["set", "G", "--assignee", ""])
+        self.assertEqual(ns.assignee, "")
+        ns2 = aslan.build_parser().parse_args(["set", "G", "--name", "x"])
+        self.assertIsNone(ns2.assignee)
+
     def test_all_subcommands_parse(self):
         p = aslan.build_parser()
         argvs = [

@@ -130,11 +130,15 @@ python3 -m unittest discover -s tests
   fields the value must be the enum-option gid, not the visible label — run
   `aslan fields` to list fields and their option gids.
 - `--goal "value"` is the friendly path for the field named by
-  `$ASANA_GOAL_FIELD`: it resolves the field by name and matches your value to
-  an option **name** (exact, then case-insensitive substring), erroring with the
-  list of valid options if there's no unique match. Works on `create`,
-  `subtask`, and `set`, and needs a workspace. Multi-select (`multi_enum`) goal
-  fields are handled automatically.
+  `$ASANA_GOAL_FIELD`: it resolves the field by name (exact match wins over
+  substring) and, for enum/`multi_enum` fields, matches your value to an option
+  **name** (exact, then case-insensitive substring), erroring with the list of
+  valid options if there's no unique match. `date` and `number` goal fields get
+  the right JSON shape; `text` fields take the raw string; an empty value is an
+  error. Works on `create`, `subtask`, and `set`, and needs a workspace.
+  It resolves **workspace/org-shared** custom fields only — a project-local goal
+  field won't be found by name; use `aslan fields <project>` to get its gid and
+  set it with `--field <gid>:<value>`.
 - `set` edits an existing task in one PUT. It uses presence, not truthiness, so
   you can explicitly clear: `--assignee ""` unassigns, `--due ""` clears the due
   date, `--notes ""` empties the description. `--name` can't be empty.
