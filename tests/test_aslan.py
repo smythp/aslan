@@ -186,6 +186,45 @@ class GoalResolver(unittest.TestCase):
             self.assertEqual(aslan._goal_custom_field("WS", "42"), {"N": 42})
             self.assertEqual(aslan._goal_custom_field("WS", "1.5"), {"N": 1.5})
 
+    def test_non_finite_number_rejected(self):
+        f = {"gid": "N", "name": "Marketing Goal Num",
+             "resource_subtype": "number"}
+        with self._patch([f]):
+            for bad in ("nan", "inf", "-inf", "1e400"):
+                with self.assertRaises(SystemExit):
+                    aslan._goal_custom_field("WS", bad)
+
+    def test_whitespace_hint_rejected(self):
+        with self._patch([ENUM_FIELD], hint="   "):
+            with self.assertRaises(SystemExit):
+                aslan._goal_custom_field("WS", "Lead the Category")
+
+
+class MatchByName(unittest.TestCase):
+    def test_exact_wins_over_substring(self):
+        items = [{"name": "Goal", "gid": "1"},
+                 {"name": "Goal Status", "gid": "2"}]
+        self.assertEqual([i["gid"] for i in aslan._match_by_name(items, "Goal")],
+                         ["1"])
+
+    def test_substring_fallback(self):
+        items = [{"name": "Marketing Goal FY27", "gid": "1"}]
+        self.assertEqual(
+            [i["gid"] for i in aslan._match_by_name(items, "marketing goal")],
+            ["1"])
+
+    def test_empty_or_blank_hint_matches_nothing(self):
+        items = [{"name": "X", "gid": "1"}]
+        self.assertEqual(aslan._match_by_name(items, "   "), [])
+        self.assertEqual(aslan._match_by_name(items, None), [])
+
+    def test_goal_of_prefers_exact_field(self):
+        task = {"custom_fields": [
+            {"name": "Goal Status", "display_value": "wrong"},
+            {"name": "Goal", "display_value": "right"}]}
+        with mock.patch.object(aslan, "GOAL_FIELD_HINT", "Goal"):
+            self.assertEqual(aslan.goal_of(task), "right")
+
 
 class Requests(unittest.TestCase):
     def setUp(self):

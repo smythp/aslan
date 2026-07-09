@@ -16,6 +16,7 @@ for an agent to parse. Pass --json on read commands for JSON output.
 import argparse
 import datetime
 import json
+import math
 import os
 import shlex
 import socket
@@ -149,11 +150,21 @@ def _custom_fields(pairs):
     return out
 
 
+def _match_by_name(items, hint):
+    # Shared name-matching: exact (case-insensitive, stripped) wins; fall back
+    # to substring only when there's no exact hit. Used by the goal display
+    # helper and the goal write-field resolver so both pick the same field.
+    hint = (hint or "").strip().lower()
+    if not hint:
+        return []
+    exact = [i for i in items if (i.get("name") or "").strip().lower() == hint]
+    return exact or [i for i in items
+                     if hint in (i.get("name") or "").strip().lower()]
+
+
 def goal_of(task):
-    for cf in task.get("custom_fields") or []:
-        if GOAL_FIELD_HINT and GOAL_FIELD_HINT.lower() in (cf.get("name") or "").lower():
-            return cf.get("display_value") or ""
-    return ""
+    matches = _match_by_name(task.get("custom_fields") or [], GOAL_FIELD_HINT)
+    return (matches[0].get("display_value") or "") if matches else ""
 
 
 def cmd_whoami(a):
@@ -353,14 +364,10 @@ def _resolve_goal_field(workspace):
     # Exact (case-insensitive) name wins; only if there's no exact match do we
     # fall back to substring, so "Goal" doesn't get shadowed by "Goal Status".
     # Note: this searches workspace-shared fields, not project-local ones.
-    if not GOAL_FIELD_HINT:
+    if not GOAL_FIELD_HINT.strip():  # unset or whitespace-only
         sys.exit("error: --goal needs $ASANA_GOAL_FIELD set to the goal "
                  "custom-field's name.")
-    hint = GOAL_FIELD_HINT.strip().lower()
-    fields = _ws_custom_fields(workspace)
-    exact = [f for f in fields if (f.get("name") or "").strip().lower() == hint]
-    matches = exact or [f for f in fields
-                        if hint in (f.get("name") or "").strip().lower()]
+    matches = _match_by_name(_ws_custom_fields(workspace), GOAL_FIELD_HINT)
     if not matches:
         sys.exit(f"error: no custom field matching $ASANA_GOAL_FIELD "
                  f"({GOAL_FIELD_HINT!r}) in this workspace.")
@@ -409,6 +416,9 @@ def _goal_custom_field(workspace, value):
             n = float(value)
         except ValueError:
             sys.exit(f"error: {value!r} is not a number for "
+                     f"'{field.get('name','')}'.")
+        if not math.isfinite(n):  # nan/inf would serialize to invalid JSON
+            sys.exit(f"error: {value!r} is not a finite number for "
                      f"'{field.get('name','')}'.")
         return {gid: int(n) if n.is_integer() else n}
     return {gid: value}
