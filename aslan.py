@@ -275,9 +275,8 @@ def _base_body(a):
     if a.notes:
         body["notes"] = a.notes
     if a.assignee:
-        # Route "me" through ME so $ASANA_USER can retarget it, matching
-        # my-tasks/digest; any other value is a user gid passed through.
-        body["assignee"] = ME if a.assignee == "me" else a.assignee
+        # "me" (via ME/$ASANA_USER), a gid, or a name resolved by typeahead.
+        body["assignee"] = _resolve_user(a.workspace, a.assignee)
     if a.due:
         body["due_on"] = _parse_date(a.due)
     cf = _custom_fields(a.field)
@@ -333,7 +332,7 @@ def cmd_create(a):
     require_workspace(a)
     body["workspace"] = a.workspace
     if a.project:
-        body["projects"] = a.project
+        body["projects"] = [_resolve_project(a.workspace, p) for p in a.project]
     _emit_created(a, "/tasks", body)
 
 
@@ -350,6 +349,55 @@ def _typeahead(workspace, rtype, query, count=20, opt_fields="name"):
     return call("GET", f"/workspaces/{workspace}/typeahead",
                 {"resource_type": rtype, "query": query,
                  "opt_fields": opt_fields, "count": count})["data"]
+
+
+def _looks_like_gid(s):
+    # Asana gids are numeric strings; a person/project name won't be all digits,
+    # so an all-digit value is treated as a gid and skips name resolution.
+    return s.isdigit()
+
+
+def _pick_one(matches, query, kind):
+    # Reduce typeahead candidates to a single gid: an exact (case-insensitive)
+    # name match wins; else a lone candidate is taken; else it's ambiguous and
+    # we ask the caller to pass a gid, listing the options.
+    matches = matches or []
+    if not matches:
+        sys.exit(f"error: no {kind} matching {query!r} — run `aslan {kind}s` "
+                 f"to find its gid.")
+    exact = [m for m in matches
+             if (m.get("name") or "").strip().lower() == query.strip().lower()]
+    if len(exact) == 1:
+        return exact[0]["gid"]
+    if not exact and len(matches) == 1:
+        return matches[0]["gid"]
+    pool = exact or matches
+    opts = ", ".join(f"{m.get('name','')} ({m['gid']})" for m in pool[:10])
+    sys.exit(f"error: {query!r} is ambiguous for {kind} — matches {opts}. "
+             f"Pass a gid to disambiguate.")
+
+
+def _resolve_user(workspace, s):
+    # "me" -> ME; a numeric gid passes through untouched; otherwise resolve a
+    # display name via typeahead (which needs a workspace).
+    if s == "me":
+        return ME
+    if _looks_like_gid(s):
+        return s
+    if not workspace:
+        sys.exit("error: resolving an assignee by name needs a workspace — "
+                 "set $ASANA_WORKSPACE, or pass a user gid.")
+    return _pick_one(_typeahead(workspace, "user", s), s, "user")
+
+
+def _resolve_project(workspace, s):
+    # A numeric gid passes through; otherwise resolve a project name.
+    if _looks_like_gid(s):
+        return s
+    if not workspace:
+        sys.exit("error: resolving a project by name needs a workspace — "
+                 "set $ASANA_WORKSPACE, or pass a project gid.")
+    return _pick_one(_typeahead(workspace, "project", s), s, "project")
 
 
 def cmd_search(a):
@@ -581,7 +629,7 @@ def cmd_set(a):
         if a.assignee == "":
             body["assignee"] = None
         else:
-            body["assignee"] = ME if a.assignee == "me" else a.assignee
+            body["assignee"] = _resolve_user(a.workspace, a.assignee)
     if a.notes is not None:
         body["notes"] = a.notes
     if a.due is not None:
@@ -749,10 +797,12 @@ def build_parser():
     cr.add_argument("name")
     cr.add_argument("--notes", help="task description/notes")
     cr.add_argument("--assignee",
-                    help="assignee gid or 'me' (default: unassigned)")
+                    help="assignee gid, 'me', or a user name to resolve "
+                         "(default: unassigned)")
     cr.add_argument("--due", metavar="YYYY-MM-DD", help="due date")
     cr.add_argument("--project", action="append", metavar="GID",
-                    help="add to a project (repeatable); top-level tasks only")
+                    help="add to a project by gid or name (repeatable); "
+                         "top-level tasks only")
     cr.add_argument("--parent", metavar="GID",
                     help="create as a subtask of this parent task gid")
     cr.add_argument("--field", action="append", metavar="GID:VALUE",
@@ -772,7 +822,8 @@ def build_parser():
     st.add_argument("name")
     st.add_argument("--notes", help="task description/notes")
     st.add_argument("--assignee",
-                    help="assignee gid or 'me' (default: unassigned)")
+                    help="assignee gid, 'me', or a user name to resolve "
+                         "(default: unassigned)")
     st.add_argument("--due", metavar="YYYY-MM-DD", help="due date")
     st.add_argument("--field", action="append", metavar="GID:VALUE",
                     help="set a custom field, <field_gid>:<value> (repeatable); "
@@ -842,7 +893,7 @@ def build_parser():
     se.add_argument("gid")
     se.add_argument("--name", help="rename the task (cannot be empty)")
     se.add_argument("--assignee",
-                    help="assignee gid or 'me'; \"\" unassigns")
+                    help="assignee gid, 'me', or name; \"\" unassigns")
     se.add_argument("--notes", help="replace the description; \"\" empties it")
     se.add_argument("--due", metavar="YYYY-MM-DD", help="due date; \"\" clears it")
     se.add_argument("--field", action="append", metavar="GID:VALUE",

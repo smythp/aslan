@@ -200,6 +200,53 @@ class GoalResolver(unittest.TestCase):
                 aslan._goal_custom_field("WS", "Lead the Category")
 
 
+class ResolveNames(unittest.TestCase):
+    def test_looks_like_gid(self):
+        self.assertTrue(aslan._looks_like_gid("123"))
+        for s in ("Dana", "12a", "", "me"):
+            self.assertFalse(aslan._looks_like_gid(s))
+
+    def test_pick_one_single(self):
+        self.assertEqual(
+            aslan._pick_one([{"gid": "1", "name": "X"}], "x", "user"), "1")
+
+    def test_pick_one_exact_among_many(self):
+        ms = [{"gid": "1", "name": "Dana"}, {"gid": "2", "name": "Dana Scully"}]
+        self.assertEqual(aslan._pick_one(ms, "Dana", "user"), "1")
+
+    def test_pick_one_none_errors(self):
+        with self.assertRaises(SystemExit):
+            aslan._pick_one([], "x", "user")
+
+    def test_pick_one_ambiguous_errors(self):
+        ms = [{"gid": "1", "name": "Dana A"}, {"gid": "2", "name": "Dana B"}]
+        with self.assertRaises(SystemExit):
+            aslan._pick_one(ms, "Dana", "user")
+
+    def test_resolve_user_me(self):
+        with mock.patch.object(aslan, "ME", "MEGID"):
+            self.assertEqual(aslan._resolve_user("WS", "me"), "MEGID")
+
+    def test_resolve_user_gid_passthrough(self):
+        self.assertEqual(aslan._resolve_user("WS", "999"), "999")
+
+    def test_resolve_user_name(self):
+        with mock.patch.object(aslan, "_typeahead",
+                               lambda *a, **k: [{"gid": "U", "name": "Dana"}]):
+            self.assertEqual(aslan._resolve_user("WS", "Dana"), "U")
+
+    def test_resolve_user_name_needs_workspace(self):
+        with self.assertRaises(SystemExit):
+            aslan._resolve_user("", "Dana")
+
+    def test_resolve_project_gid_passthrough(self):
+        self.assertEqual(aslan._resolve_project("WS", "123"), "123")
+
+    def test_resolve_project_name_needs_workspace(self):
+        with self.assertRaises(SystemExit):
+            aslan._resolve_project("", "Website")
+
+
 class ErrorHint(unittest.TestCase):
     def test_hint_on_custom_field_not_attached(self):
         body = '{"errors":[{"message":"Custom field with ID 1 is not on given object"}]}'
@@ -314,6 +361,30 @@ class Requests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             aslan.cmd_delete(make_args(gid="G", yes=False))
         self.assertEqual(self.calls, [])  # refused before any network
+
+    def test_create_resolves_assignee_name(self):
+        with mock.patch.object(aslan, "_typeahead",
+                               lambda *a, **k: [{"gid": "U1", "name": "Dana"}]):
+            aslan.cmd_create(make_args(name="T", assignee="Dana", workspace="WS"))
+        self.assertEqual(self.calls[-1][3]["assignee"], "U1")
+
+    def test_create_resolves_project_name(self):
+        with mock.patch.object(aslan, "_typeahead",
+                               lambda *a, **k: [{"gid": "P1", "name": "Website"}]):
+            aslan.cmd_create(make_args(name="T", project=["Website"],
+                                       workspace="WS"))
+        self.assertEqual(self.calls[-1][3]["projects"], ["P1"])
+
+    def test_create_assignee_gid_no_resolution(self):
+        # A numeric assignee must NOT trigger a typeahead lookup.
+        with mock.patch.object(aslan, "_typeahead", self._boom_typeahead):
+            aslan.cmd_create(make_args(name="T", assignee="12345",
+                                       workspace="WS"))
+        self.assertEqual(self.calls[-1][3]["assignee"], "12345")
+
+    @staticmethod
+    def _boom_typeahead(*a, **k):
+        raise AssertionError("typeahead called for a gid")
 
 
 class DryRunOffline(unittest.TestCase):
