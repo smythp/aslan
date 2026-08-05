@@ -22,8 +22,8 @@ import aslan  # noqa: E402
 
 def make_args(**over):
     """A namespace with every attribute the command functions may read."""
-    base = dict(name=None, notes=None, assignee=None, due=None, field=None,
-                goal=None, parent=None, project=None, workspace="WS",
+    base = dict(name=None, notes=None, html_notes=None, assignee=None, due=None,
+                field=None, goal=None, parent=None, project=None, workspace="WS",
                 gid="TASK", dry_run=False, json=False, yes=False,
                 query=None, all=False)
     base.update(over)
@@ -65,6 +65,16 @@ class PureHelpers(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 aslan._clean_parent(bad)
 
+    def test_html_notes_wrapped_passthrough(self):
+        html = '<body><h2>Recap</h2><a href="http://x">link</a></body>'
+        self.assertEqual(aslan._html_notes(html), html)
+
+    def test_html_notes_bare_fragment_rejected(self):
+        for bad in ("<h2>Hi</h2>", "plain text", "<body>unclosed",
+                    "unopened</body>", ""):
+            with self.assertRaises(SystemExit):
+                aslan._html_notes(bad)
+
 
 class BaseBody(unittest.TestCase):
     def test_me_routing(self):
@@ -85,6 +95,13 @@ class BaseBody(unittest.TestCase):
                                        field=["9:8"]))
         self.assertEqual(b, {"name": "N", "notes": "hi", "due_on": "2026-01-02",
                              "custom_fields": {"9": "8"}})
+
+    def test_html_notes_wins_over_notes(self):
+        # Parser makes them mutually exclusive, but if both arrive html wins and
+        # plain notes is never sent.
+        b = aslan._base_body(make_args(name="N", html_notes="<body>x</body>",
+                                       notes="ignored"))
+        self.assertEqual(b, {"name": "N", "html_notes": "<body>x</body>"})
 
 
 ENUM_FIELD = {"gid": "F", "name": "Marketing Goal FY27",
@@ -345,6 +362,18 @@ class Requests(unittest.TestCase):
         self.assertIsNone(body["assignee"])
         self.assertIsNone(body["due_on"])
 
+    def test_create_html_notes(self):
+        aslan.cmd_create(make_args(name="T", workspace="WS",
+                                   html_notes="<body>hi</body>"))
+        self.assertEqual(self.calls[-1][3]["html_notes"], "<body>hi</body>")
+        self.assertNotIn("notes", self.calls[-1][3])
+
+    def test_set_html_notes(self):
+        aslan.cmd_set(make_args(gid="G", html_notes="<body>hi</body>"))
+        method, path, _params, body = self.calls[-1]
+        self.assertEqual((method, path), ("PUT", "/tasks/G"))
+        self.assertEqual(body, {"html_notes": "<body>hi</body>"})
+
     def test_set_nothing_errors(self):
         with self.assertRaises(SystemExit):
             aslan.cmd_set(make_args(gid="G"))
@@ -524,6 +553,19 @@ class ParserWiring(unittest.TestCase):
         self.assertEqual(ns.assignee, "")
         ns2 = aslan.build_parser().parse_args(["set", "G", "--name", "x"])
         self.assertIsNone(ns2.assignee)
+
+    def test_notes_and_html_notes_mutually_exclusive(self):
+        p = aslan.build_parser()
+        for cmd in (["create", "N"], ["subtask", "P", "N"], ["set", "G"]):
+            with self.assertRaises(SystemExit):
+                p.parse_args(cmd + ["--notes", "a",
+                                    "--html-notes", "<body>b</body>"])
+
+    def test_html_notes_maps_to_dest(self):
+        ns = aslan.build_parser().parse_args(
+            ["create", "N", "--html-notes", "<body>b</body>"])
+        self.assertEqual(ns.html_notes, "<body>b</body>")
+        self.assertIsNone(ns.notes)
 
     def test_all_subcommands_parse(self):
         p = aslan.build_parser()
