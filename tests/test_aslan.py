@@ -13,7 +13,7 @@ import os
 import sys
 import types
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -65,15 +65,195 @@ class PureHelpers(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 aslan._clean_parent(bad)
 
-    def test_html_notes_wrapped_passthrough(self):
-        html = '<body><h2>Recap</h2><a href="http://x">link</a></body>'
-        self.assertEqual(aslan._html_notes(html), html)
 
-    def test_html_notes_bare_fragment_rejected(self):
-        for bad in ("<h2>Hi</h2>", "plain text", "<body>unclosed",
-                    "unopened</body>", ""):
-            with self.assertRaises(SystemExit):
-                aslan._html_notes(bad)
+class NotesHtml(unittest.TestCase):
+    """Every description goes out as html_notes; these pin both shapes.
+
+    The expectations below were checked against the live Asana API, so a
+    failure here means aslan drifted, not that Asana did.
+    """
+
+    def test_plain_text_is_escaped_and_wrapped(self):
+        self.assertEqual(aslan._notes_html("A && B, a<b, 5>4"),
+                         "<body>A &amp;&amp; B, a&lt;b, 5&gt;4</body>")
+
+    def test_plain_text_keeps_quotes_and_newlines(self):
+        # Escaping quotes would leak &#x27; into the description: Asana decodes
+        # named entities but not numeric ones.
+        self.assertEqual(aslan._notes_html("it's \"fine\"\n\ntwo"),
+                         "<body>it's \"fine\"\n\ntwo</body>")
+
+    def test_empty_notes_clears(self):
+        self.assertEqual(aslan._notes_html(""), "<body></body>")
+
+    def test_wrapped_markup_passes_through(self):
+        m = '<body><h2>Recap</h2><a href="http://x">link</a></body>'
+        self.assertEqual(aslan._notes_html(m), m)
+
+    def test_p_and_br_are_rejected_with_the_fix(self):
+        # aslan deliberately doesn't rewrite these. Asana inserts its own breaks
+        # around headings, lists and quotes, so converting <p> correctly means
+        # modelling its renderer — a document converter, not an Asana client.
+        # Both spellings of <br> must behave the same.
+        for markup, advice in (("<body><p>x</p></body>", "blank line"),
+                               ("<body>a<br>b</body>", "literal newline"),
+                               ("<body>a<br/>b</body>", "literal newline")):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._notes_html(markup)
+            self.assertIn(advice, str(cm.exception))
+
+    def test_unsupported_tags_get_specific_advice(self):
+        # The allowlist alone tells a caller what's legal, not what to do.
+        for markup, advice in (("<body><div>x</div></body>", "literal newlines"),
+                               ("<body><img src='x'/></body>", "attach it"),
+                               ("<body><h4>x</h4></body>", "stop at <h3>"),
+                               ("<body><del>x</del></body>", "<s>")):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._notes_html(markup)
+            self.assertIn(advice, str(cm.exception))
+
+    def test_markup_is_passed_through_byte_for_byte(self):
+        # The contract: markup in, markup out. Nothing is normalised — not
+        # void-tag spelling, not entities, not whitespace — because normalising
+        # is how the earlier version came to drop content silently.
+        for markup in ("<body><h2>T</h2>Body text.</body>",
+                       "<body><ul><li>a</li><li>b</li></ul></body>",
+                       "<body><blockquote>quoted</blockquote>after</body>",
+                       '<body><a href="https://x.com">b</a></body>',
+                       "<body>a<hr>b</body>",
+                       "<body>a<hr/>b</body>",
+                       "<body>&#x27;q&#x27;</body>",
+                       '<body><a href="https://x.com?a=1&amp;b=2">l</a></body>',
+                       "<body><h2>T</h2>\n<ul><li>a</li></ul></body>"):
+            self.assertEqual(aslan._notes_html(markup), markup)
+
+    def test_unsupported_tag_names_itself(self):
+        for bad, tag in (("<body><img src='x'/></body>", "<img>"),
+                         ("<body><div>x</div></body>", "<div>"),
+                         ("<body><del>x</del></body>", "<del>")):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._notes_html(bad)
+            self.assertIn(tag, str(cm.exception))
+
+    def test_mis_nested_tags_are_named(self):
+        # Asana answers mis-nesting with the same opaque parse error it gives an
+        # unsupported tag, so the local check has to catch structure too.
+        with self.assertRaises(SystemExit) as cm:
+            aslan._notes_html("<body><strong><em>x</strong></em></body>")
+        self.assertIn("nest", str(cm.exception))
+
+    def test_unclosed_tag_is_named(self):
+        with self.assertRaises(SystemExit) as cm:
+            aslan._notes_html("<body><strong>x</body>")
+        self.assertIn("strong", str(cm.exception))
+
+    def test_bare_li_outside_a_list_is_rejected(self):
+        # Verified against the live API: Asana rejects a list item with no list.
+        with self.assertRaises(SystemExit) as cm:
+            aslan._notes_html("<body><li>x</li></body>")
+        self.assertIn("<li>", str(cm.exception))
+        # ...but the same tag inside a list is fine.
+        self.assertEqual(aslan._notes_html("<body><ul><li>x</li></ul></body>"),
+                         "<body><ul><li>x</li></ul></body>")
+
+    def test_markup_with_a_prolog_is_rejected_not_escaped(self):
+        # A comment/<!DOCTYPE>/PI before the wrapper is still markup. Escaping
+        # it into literal text would silently change what the caller meant, and
+        # Asana rejects it anyway (html_lacks_body).
+        for markup in ("<!--c--><body>x</body>",
+                       "<!DOCTYPE x><body>x</body>",
+                       "<?pi x?><body>x</body>"):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._notes_html(markup)
+            self.assertIn("<body> element alone", str(cm.exception))
+
+    def test_non_lowercase_closing_wrapper_says_so(self):
+        with self.assertRaises(SystemExit) as cm:
+            aslan._notes_html("<body>x</BODY>")
+        self.assertIn("lowercase </body>", str(cm.exception))
+
+    def test_uppercase_tags_are_left_to_asana(self):
+        # Measured: Asana accepts <STRONG>x</STRONG> and even <STRONG>x</strong>,
+        # normalising both to lowercase. Rejecting them locally would refuse
+        # markup the API takes — a false rejection is worse than a missed catch.
+        for markup in ("<body><STRONG>x</STRONG></body>",
+                       "<body><STRONG>x</strong></body>"):
+            self.assertEqual(aslan._notes_html(markup), markup)
+
+    def test_content_after_body_is_named_accurately(self):
+        # The body does close here; saying it doesn't sends the caller after the
+        # wrong problem.
+        with self.assertRaises(SystemExit) as cm:
+            aslan._notes_html("<body>x</body>tail")
+        self.assertIn("after </body>", str(cm.exception))
+
+    def test_more_than_one_body_is_rejected(self):
+        for markup in ("<body>x</body><body>y</body>",
+                       "<body><body>x</body></body>"):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._notes_html(markup)
+            self.assertIn("single <body>", str(cm.exception))
+
+    def test_stray_closing_tag_is_reported(self):
+        with self.assertRaises(SystemExit) as cm:
+            aslan._notes_html("<body>x</div></body>")
+        self.assertIn("div", str(cm.exception).lower())
+
+    def test_whitespace_between_tags_is_preserved_verbatim(self):
+        # Pretty-printed converter output must survive untouched now that
+        # nothing rewrites spacing.
+        markup = "<body><h2>T</h2>\n<ul><li>a</li></ul></body>"
+        self.assertEqual(aslan._notes_html(markup), markup)
+
+    def test_constructs_asana_rejects_are_named_not_dropped(self):
+        # Each is rejected by the live API, and each arrives on a different
+        # HTMLParser callback. Miss a callback and the construct reaches Asana
+        # unchecked, producing exactly the opaque parse error this validator
+        # exists to pre-empt — so all four are covered, not just CDATA.
+        for markup, expected in (
+                ("<body>a<!--c-->b</body>", "comment"),
+                ("<body><?pi x?>b</body>", "processing instruction"),
+                ("<body><!DOCTYPE x>b</body>", "DOCTYPE"),
+                ("<body><![CDATA[x]]></body>", "CDATA"),
+                ('<body><a href="x" href="y">z</a></body>', "duplicate href"),
+                ("<body><a href>z</a></body>", 'href="..."')):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._notes_html(markup)
+            self.assertIn(expected, str(cm.exception))
+
+    def test_non_bare_body_wrapper_is_an_error_not_silent_text(self):
+        # Asana rejects <body >, <BODY> and <body class="x"> alike. Escaping
+        # them into literal text would silently discard the caller's markup.
+        for bad in ('<body >x</body>', '<BODY>x</BODY>', '<body id="a">x</body>'):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._notes_html(bad)
+            self.assertIn("bare lowercase", str(cm.exception))
+
+    def test_unclosed_body_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            aslan._notes_html("<body>unclosed")
+
+    def test_bare_fragment_is_treated_as_text_not_markup(self):
+        # No <body> wrapper means the caller meant text, so tags land literally
+        # rather than silently becoming markup.
+        self.assertEqual(aslan._notes_html("<h2>Hi</h2>"),
+                         "<body>&lt;h2&gt;Hi&lt;/h2&gt;</body>")
+
+    def test_bare_ampersand_in_markup_is_left_alone(self):
+        # Measured: Asana accepts a bare & and escapes it itself, so touching
+        # the caller's content here would be a rewrite that buys nothing.
+        self.assertEqual(aslan._notes_html("<body><b>A & B</b></body>"),
+                         "<body><b>A & B</b></body>")
+
+    def test_bare_less_than_in_markup_is_rejected(self):
+        # A bare < is the one Asana genuinely can't parse.
+        with self.assertRaises(SystemExit) as cm:
+            aslan._notes_html("<body>a < b</body>")
+        self.assertIn("&lt;", str(cm.exception))
+
+    def test_deliberate_entities_survive(self):
+        self.assertEqual(aslan._notes_html("<body>a &amp; b</body>"),
+                         "<body>a &amp; b</body>")
 
 
 class BaseBody(unittest.TestCase):
@@ -86,22 +266,29 @@ class BaseBody(unittest.TestCase):
         b = aslan._base_body(make_args(name="N", assignee="999"))
         self.assertEqual(b["assignee"], "999")
 
-    def test_drops_unset_and_empty_notes(self):
-        b = aslan._base_body(make_args(name="N", notes="", due=None, field=None))
+    def test_drops_unset_notes(self):
+        b = aslan._base_body(make_args(name="N", notes=None, due=None,
+                                       field=None))
         self.assertEqual(b, {"name": "N"})
+
+    def test_empty_notes_is_sent_not_dropped(self):
+        # Presence, not truthiness: --notes "" means an empty description on
+        # create for the same reason it does on set.
+        b = aslan._base_body(make_args(name="N", notes="", due=None,
+                                       field=None))
+        self.assertEqual(b, {"name": "N", "html_notes": "<body></body>"})
 
     def test_includes_set_fields(self):
         b = aslan._base_body(make_args(name="N", notes="hi", due="2026-01-02",
                                        field=["9:8"]))
-        self.assertEqual(b, {"name": "N", "notes": "hi", "due_on": "2026-01-02",
+        self.assertEqual(b, {"name": "N", "html_notes": "<body>hi</body>",
+                             "due_on": "2026-01-02",
                              "custom_fields": {"9": "8"}})
 
-    def test_html_notes_wins_over_notes(self):
-        # Parser makes them mutually exclusive, but if both arrive html wins and
-        # plain notes is never sent.
-        b = aslan._base_body(make_args(name="N", html_notes="<body>x</body>",
-                                       notes="ignored"))
-        self.assertEqual(b, {"name": "N", "html_notes": "<body>x</body>"})
+    def test_notes_always_go_out_as_html(self):
+        b = aslan._base_body(make_args(name="N", notes="plain"))
+        self.assertEqual(b, {"name": "N", "html_notes": "<body>plain</body>"})
+        self.assertNotIn("notes", b)
 
 
 ENUM_FIELD = {"gid": "F", "name": "Marketing Goal FY27",
@@ -362,17 +549,30 @@ class Requests(unittest.TestCase):
         self.assertIsNone(body["assignee"])
         self.assertIsNone(body["due_on"])
 
-    def test_create_html_notes(self):
+    def test_create_sends_html_notes(self):
         aslan.cmd_create(make_args(name="T", workspace="WS",
-                                   html_notes="<body>hi</body>"))
+                                   notes="<body>hi</body>"))
         self.assertEqual(self.calls[-1][3]["html_notes"], "<body>hi</body>")
         self.assertNotIn("notes", self.calls[-1][3])
 
-    def test_set_html_notes(self):
-        aslan.cmd_set(make_args(gid="G", html_notes="<body>hi</body>"))
+    def test_set_sends_html_notes(self):
+        aslan.cmd_set(make_args(gid="G", notes="<body>hi</body>"))
         method, path, _params, body = self.calls[-1]
         self.assertEqual((method, path), ("PUT", "/tasks/G"))
         self.assertEqual(body, {"html_notes": "<body>hi</body>"})
+
+    def test_task_reads_back_html_notes(self):
+        # The round trip this change exists to close: drop html_notes from
+        # opt_fields and an agent editing a description silently loses markup.
+        aslan.cmd_task(make_args(gid="G", json=True))
+        _method, path, params, _body = self.calls[-1]
+        self.assertEqual(path, "/tasks/G")
+        self.assertIn("html_notes", params["opt_fields"])
+        self.assertIn("notes", params["opt_fields"])
+
+    def test_set_empty_notes_clears_description(self):
+        aslan.cmd_set(make_args(gid="G", notes=""))
+        self.assertEqual(self.calls[-1][3], {"html_notes": "<body></body>"})
 
     def test_set_nothing_errors(self):
         with self.assertRaises(SystemExit):
@@ -554,16 +754,27 @@ class ParserWiring(unittest.TestCase):
         ns2 = aslan.build_parser().parse_args(["set", "G", "--name", "x"])
         self.assertIsNone(ns2.assignee)
 
-    def test_notes_and_html_notes_mutually_exclusive(self):
+    def test_notes_is_the_only_description_flag(self):
         p = aslan.build_parser()
         for cmd in (["create", "N"], ["subtask", "P", "N"], ["set", "G"]):
-            with self.assertRaises(SystemExit):
-                p.parse_args(cmd + ["--notes", "a",
-                                    "--html-notes", "<body>b</body>"])
+            ns = p.parse_args(cmd + ["--notes", "<body>b</body>"])
+            self.assertEqual(ns.notes, "<body>b</body>")
+            self.assertIsNone(ns.html_notes)
 
-    def test_html_notes_maps_to_dest(self):
-        ns = aslan.build_parser().parse_args(
-            ["create", "N", "--html-notes", "<body>b</body>"])
+    def test_html_notes_flag_is_fatal_with_a_migration(self):
+        # The removed flag stays fatal — it must never quietly feed `notes`
+        # again — but an existing script gets a fix it can act on rather than
+        # argparse's bare "unrecognized arguments".
+        for fn, args in ((aslan.cmd_create, make_args(name="N", html_notes="x")),
+                         (aslan.cmd_set, make_args(gid="G", html_notes="x"))):
+            with self.assertRaises(SystemExit) as cm:
+                fn(args)
+            self.assertIn("--notes", str(cm.exception))
+            self.assertIn("removed", str(cm.exception))
+
+    def test_html_notes_parses_but_never_reaches_a_request(self):
+        p = aslan.build_parser()
+        ns = p.parse_args(["create", "N", "--html-notes", "<body>b</body>"])
         self.assertEqual(ns.html_notes, "<body>b</body>")
         self.assertIsNone(ns.notes)
 

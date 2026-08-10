@@ -15,6 +15,7 @@ for an agent to parse. Pass --json on read commands for JSON output.
 """
 import argparse
 import datetime
+import html
 import json
 import math
 import os
@@ -22,6 +23,7 @@ import shlex
 import socket
 import subprocess
 import sys
+from html.parser import HTMLParser
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -217,7 +219,11 @@ def cmd_my_tasks(a):
 
 
 def cmd_task(a):
-    fields = ("name,completed,due_on,notes,assignee.name,"
+    # html_notes rides along so a client can read a description back in the same
+    # shape `--notes` writes it. Without it an agent editing a rich-text
+    # description would fetch the flattened plain text and re-post it, silently
+    # dropping the markup. The human view stays plain; --json carries both.
+    fields = ("name,completed,due_on,notes,html_notes,assignee.name,"
               "custom_fields.name,custom_fields.display_value,permalink_url")
     d = call("GET", f"/tasks/{a.gid}", {"opt_fields": fields})["data"]
     if a.json:
@@ -268,28 +274,239 @@ def cmd_due(a):
     print(f"after:  {before.get('name','')}  {a.gid}  due {iso}")
 
 
-def _html_notes(html):
-    # Asana's rich-text description field. The value must be a single
-    # <body>...</body> element wrapping a restricted subset of HTML; aslan
-    # passes it through verbatim so callers own the markup. Guard the common
-    # footgun of sending a bare fragment, which Asana rejects with an opaque
-    # 400.
-    if "<body>" not in html or "</body>" not in html:
-        sys.exit("error: --html-notes must be Asana rich text wrapped in a "
-                 "single <body>...</body> element.")
-    return html
+# Asana's description is a rich-text field: it takes a <body>-wrapped subset of
+# HTML and derives the plain `notes` from it. The subset below was measured
+# against the live API (2026-08-10), not taken from the docs. Anything outside
+# it comes back as a bare "XML is invalid" that never names the offending tag,
+# so aslan checks locally and says which tag it was.
+ASANA_TAGS = {"body", "h1", "h2", "h3", "strong", "b", "em", "i", "u", "s",
+              "code", "pre", "blockquote", "ul", "ol", "li", "a", "hr", "span",
+              "table", "tr", "td"}
+
+# Void in Asana's subset: never pushed on the open-element stack.
+_VOID_TAGS = {"hr"}
+
+# Asana rejects a list item outside a list, so the local check has to know the
+# ancestry, not just the tag name.
+_LIST_PARENTS = {"ul", "ol"}
+
+# Tags callers reach for that Asana doesn't take, each with the specific fix.
+# aslan deliberately does NOT rewrite these: <p> and <br> in particular look
+# trivial to convert, but Asana inserts its own breaks around headings, lists
+# and quotes, so getting the spacing right means modelling its renderer. That
+# is a document converter, not an Asana client. Saying what to write instead is
+# the part worth owning.
+_TAG_ADVICE = {
+    "p": "Asana has no <p> — separate paragraphs with a literal blank line",
+    "br": "Asana has no <br> — use a literal newline",
+    "div": "Asana has no <div> — use literal newlines between blocks",
+    "img": "Asana descriptions can't inline an image — attach it to the task",
+    "h4": "Asana headings stop at <h3>",
+    "h5": "Asana headings stop at <h3>",
+    "h6": "Asana headings stop at <h3>",
+    "del": "use <s> for strikethrough",
+    "strike": "use <s> for strikethrough",
+}
+
+
+class _AsanaRichText(HTMLParser):
+    """Decide whether Asana will accept a caller's markup. Emits nothing.
+
+    aslan hands the markup to Asana byte for byte, so this class only inspects.
+    An earlier version re-emitted a normalised document, which meant quietly
+    changing content the caller owns — and quietly dropping the constructs it
+    had no handler for. Asana rejects everything outside its subset with a bare
+    "XML is invalid" that never names the offender, so the check has to be local
+    to be worth anything; it does not have to rewrite to be local.
+
+    Deliberately a filter, not a full XML validator. HTMLParser is lenient where
+    XML isn't — it repairs `</b bogus>` and unquoted attribute values — so some
+    malformed input still reaches Asana and earns its error. Closing that gap
+    means writing an XML parser, and xml.etree can't stand in: it is stricter
+    than Asana, rejecting a bare <hr> and undefined entities that Asana accepts,
+    which would turn missed catches into false rejections. A missed catch costs
+    one opaque error; a false rejection makes valid markup unsendable.
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.bad = []      # tags outside Asana's subset
+        self.errors = []   # structural problems, already phrased for the user
+        self.open = []     # open elements, innermost last
+        self._dropped = []  # rejected opens, so their closes don't cascade
+        self._bodies = 0    # Asana allows exactly one <body>
+
+    def _misplaced(self, tag):
+        # Say which close was expected, so the fix is obvious; if the tag was
+        # never opened at all, say that instead of implying a nesting slip.
+        if tag not in self.open:
+            return f"</{tag}> with no matching <{tag}>"
+        return (f"</{tag}> where </{self.open[-1]}> was expected "
+                f"(tags must nest)")
+
+    def _reject(self, tag, close):
+        # Remember a rejected open tag so its matching close doesn't also report
+        # a nesting error: one problem should produce one complaint.
+        if not close and tag not in _VOID_TAGS:
+            self._dropped.append(tag)
+
+    def handle_starttag(self, tag, attrs, close=False):
+        if tag not in ASANA_TAGS:
+            self.bad.append(tag)
+            self._reject(tag, close)
+            return
+        if tag == "li" and not _LIST_PARENTS.intersection(self.open):
+            self.errors.append("<li> outside a <ul> or <ol>")
+            self._reject(tag, close)
+            return
+        if tag == "body":
+            self._bodies += 1
+            if self._bodies > 1:
+                self.errors.append("more than one <body> — Asana rich text is "
+                                   "a single <body>...</body> element")
+                self._reject(tag, close)
+                return
+        seen = set()
+        for name, value in attrs:
+            if value is None:
+                self.errors.append(f'valueless attribute {name} on <{tag}> — '
+                                   f'XML needs {name}="..."')
+            if name in seen:
+                self.errors.append(f"duplicate {name} attribute on <{tag}> — "
+                                   f"keep only one")
+            seen.add(name)
+        if not close and tag not in _VOID_TAGS:
+            self.open.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs, close=True)
+
+    def handle_endtag(self, tag):
+        if tag in self._dropped:
+            self._dropped.remove(tag)  # its open was already reported
+            return
+        if tag in _VOID_TAGS:
+            return
+        if tag not in ASANA_TAGS:
+            # Only reachable when the closing tag has no opening tag; an opened
+            # one is recorded in _dropped above.
+            self.bad.append(tag)
+            return
+        if not self.open or self.open[-1] != tag:
+            self.errors.append(self._misplaced(tag))
+            return
+        self.open.pop()
+
+    def handle_data(self, data):
+        # A bare < is invalid XML to Asana and comes back as an opaque parse
+        # error. A bare & is fine — Asana escapes it itself — so don't complain
+        # about one. HTMLParser hands us a lone "<" as its own data chunk.
+        if "<" in data:
+            self.errors.append("a bare < in the text — write &lt; instead")
+
+    def _no_passthrough(self, kind, fix):
+        self.errors.append(f"{kind} isn't valid in Asana rich text ({fix})")
+
+    def handle_comment(self, data):
+        # Asana rejects comments, PIs, declarations and CDATA alike, each with
+        # an opaque parse error. They arrive on four separate callbacks, so all
+        # four have to be answered or the construct reaches the API unchecked.
+        self._no_passthrough("an HTML comment", "remove it")
+
+    def handle_decl(self, decl):
+        self._no_passthrough(f"a <!{decl.split()[0]}> declaration",
+                             "send only the <body> element")
+
+    def handle_pi(self, data):
+        self._no_passthrough("a processing instruction", "remove it")
+
+    def unknown_decl(self, data):
+        kind = "a CDATA section" if data.startswith("CDATA[") else "a <![...]>"
+        self._no_passthrough(kind, "escape the text as &lt; and &amp; instead")
+
+
+def _xml_escape(text):
+    return html.escape(text, quote=False)
+
+
+def _check_removed_notes_flag(a):
+    # --html-notes briefly existed as a separate flag for rich text. It's kept
+    # hidden and fatal so an existing script gets a fix it can act on rather
+    # than argparse's bare "unrecognized arguments".
+    if getattr(a, "html_notes", None) is not None:
+        sys.exit("error: --html-notes was removed. Pass the same "
+                 "<body>...</body> value to --notes, which now takes either "
+                 "plain text or Asana rich text.")
+
+
+def _notes_html(text):
+    # One description input, two shapes. A <body>-wrapped value is markup the
+    # caller owns; anything else is plain text, escaped and wrapped so it lands
+    # unchanged (verified byte-identical against the live API, except that CRLF
+    # is normalised to LF). Callers never have to pick a flag.
+    stripped = text.strip()
+    if not stripped.startswith("<body>"):
+        # Asana wants a bare lowercase <body>; it rejects <body >, <BODY> and
+        # <body class="x"> alike. Someone who wrote one of those meant markup,
+        # so say what's wrong instead of silently escaping it into literal text.
+        # Match only a real body TAG, so plain prose like "<bodyguard>" stays
+        # plain text instead of being mistaken for a broken wrapper.
+        if (stripped[:5].lower() == "<body"
+                and (len(stripped) == 5 or stripped[5] in "> \t\r\n/")):
+            sys.exit("error: --notes must open with a bare lowercase <body> — "
+                     "Asana rejects attributes, spaces, or capitals in the "
+                     "wrapper tag.")
+        if stripped.lower().endswith("</body>"):
+            # Markup with a prolog: a comment, <!DOCTYPE> or PI before the
+            # wrapper. Escaping it into literal text would silently change what
+            # the caller meant, and Asana rejects it anyway (html_lacks_body).
+            sys.exit("error: --notes must be the <body> element alone — Asana "
+                     "rejects anything before it, including comments, "
+                     "<!DOCTYPE> and processing instructions.")
+        return f"<body>{_xml_escape(text)}</body>"
+    if not stripped.endswith("</body>"):
+        if stripped.lower().endswith("</body>"):
+            sys.exit("error: --notes must close with a lowercase </body>.")
+        if "</body>" in stripped:
+            sys.exit("error: --notes has content after </body>. Asana rich "
+                     "text must be a single <body>...</body> element.")
+        sys.exit("error: --notes opens with <body> but never closes it. Asana "
+                 "rich text must be a single <body>...</body> element.")
+    p = _AsanaRichText()
+    p.feed(text)
+    p.close()
+    # Report the first structural problem only. The ones after it are almost
+    # always consequences of the first, and a caller acting on a cascade fixes
+    # the wrong thing.
+    problems = p.errors[:1]
+    if p.bad:
+        # Lead with the specific fix for the tags callers actually reach for;
+        # fall back to the allowlist for anything else.
+        for tag in dict.fromkeys(p.bad):
+            advice = _TAG_ADVICE.get(tag)
+            problems.append(f"<{tag}> isn't supported ({advice})" if advice
+                            else f"<{tag}> isn't supported")
+        if any(t not in _TAG_ADVICE for t in p.bad):
+            problems.append("supported tags: "
+                            + ", ".join(f"<{t}>" for t
+                                        in sorted(ASANA_TAGS - {"body"})))
+    if problems:
+        sys.exit("error: --notes isn't valid Asana rich text — "
+                 + "; ".join(problems) + ".")
+    # Verbatim: the caller's markup is the caller's, and normalising it here is
+    # how the earlier version came to drop content it had no handler for.
+    return text
 
 
 def _base_body(a):
     # Fields common to a new task and a new subtask. Anything the user didn't
     # set is dropped so we never send a field Asana should treat as absent.
-    # --notes and --html-notes are mutually exclusive at the parser, so at most
-    # one is set; html_notes wins if present.
+    # Notes use presence, not truthiness, so --notes "" means the same empty
+    # description here as it does on `set`.
+    _check_removed_notes_flag(a)
     body = {"name": a.name}
-    if getattr(a, "html_notes", None) is not None:
-        body["html_notes"] = _html_notes(a.html_notes)
-    elif a.notes:
-        body["notes"] = a.notes
+    if a.notes is not None:
+        body["html_notes"] = _notes_html(a.notes)
     if a.assignee:
         # "me" (via ME/$ASANA_USER), a gid, or a name resolved by typeahead.
         body["assignee"] = _resolve_user(a.workspace, a.assignee)
@@ -640,6 +857,7 @@ def cmd_set(a):
     # Update fields on an existing task with one PUT. Uses `is not None` (not
     # truthiness) so a client can explicitly CLEAR a field: --assignee "" or
     # --due "" send null; --notes "" sets empty notes.
+    _check_removed_notes_flag(a)
     body = {}
     if a.name is not None:
         if not a.name.strip():
@@ -651,9 +869,7 @@ def cmd_set(a):
         else:
             body["assignee"] = _resolve_user(a.workspace, a.assignee)
     if a.notes is not None:
-        body["notes"] = a.notes
-    if getattr(a, "html_notes", None) is not None:
-        body["html_notes"] = _html_notes(a.html_notes)
+        body["html_notes"] = _notes_html(a.notes)
     if a.due is not None:
         body["due_on"] = None if a.due == "" else _parse_date(a.due)
     cf = _custom_fields(a.field)
@@ -664,7 +880,7 @@ def cmd_set(a):
         body["custom_fields"] = cf
     if not body:
         sys.exit("error: nothing to set — pass at least one of "
-                 "--name/--assignee/--notes/--html-notes/--due/--field/--goal.")
+                 "--name/--assignee/--notes/--due/--field/--goal.")
     if a.dry_run:
         if a.json:
             print(json.dumps({"data": body}))
@@ -772,15 +988,13 @@ def cmd_digest(a):
         print(f"{ts}  {who}  {t.get('name', '')}  {_story_line(s)}  {t['gid']}")
 
 
-def _add_notes_args(parser, notes_help):
-    # --notes (plain text) and --html-notes (Asana rich-text HTML) are two ways
-    # to write the same description field, so they're mutually exclusive.
-    grp = parser.add_mutually_exclusive_group()
-    grp.add_argument("--notes", help=notes_help)
-    grp.add_argument("--html-notes", dest="html_notes", metavar="HTML",
-                     help="description as Asana rich-text HTML wrapped in a "
-                          "single <body> tag; mutually exclusive with --notes")
-    return grp
+NOTES_HELP = (
+    "task description. Plain text (escaped for you), or Asana rich text as a "
+    "single <body>...</body> element for links, lists and emphasis. Supported "
+    "inside <body>: h1-h3, strong/b, em/i, u, s, code, pre, blockquote, "
+    "ul/ol/li, a, hr, span, table/tr/td. Asana has no <p> (use a literal "
+    "blank line) and no <br> (use a literal newline). Unsupported or "
+    "mis-nested markup fails locally before anything is sent")
 
 
 def build_parser():
@@ -828,7 +1042,9 @@ def build_parser():
         "create",
         help="create a task (top-level, or a subtask with --parent)")
     cr.add_argument("name")
-    _add_notes_args(cr, "task description/notes")
+    cr.add_argument("--notes", help=NOTES_HELP)
+    cr.add_argument("--html-notes", dest="html_notes",
+                    help=argparse.SUPPRESS)
     cr.add_argument("--assignee",
                     help="assignee gid, 'me', or a user name to resolve "
                          "(default: unassigned)")
@@ -853,7 +1069,9 @@ def build_parser():
     st = sub.add_parser("subtask", help="create a subtask under a parent task")
     st.add_argument("parent", help="parent task gid")
     st.add_argument("name")
-    _add_notes_args(st, "task description/notes")
+    st.add_argument("--notes", help=NOTES_HELP)
+    st.add_argument("--html-notes", dest="html_notes",
+                    help=argparse.SUPPRESS)
     st.add_argument("--assignee",
                     help="assignee gid, 'me', or a user name to resolve "
                          "(default: unassigned)")
@@ -927,7 +1145,9 @@ def build_parser():
     se.add_argument("--name", help="rename the task (cannot be empty)")
     se.add_argument("--assignee",
                     help="assignee gid, 'me', or name; \"\" unassigns")
-    _add_notes_args(se, "replace the description; \"\" empties it")
+    se.add_argument("--notes",
+                    help=NOTES_HELP + '; "" empties it')
+    se.add_argument("--html-notes", dest="html_notes", help=argparse.SUPPRESS)
     se.add_argument("--due", metavar="YYYY-MM-DD", help="due date; \"\" clears it")
     se.add_argument("--field", action="append", metavar="GID:VALUE",
                     help="set a custom field, <field_gid>:<value> (repeatable)")

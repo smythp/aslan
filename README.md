@@ -76,7 +76,7 @@ aslan create "name" --assignee me --due 2026-07-15   # assign + due date
 aslan create "name" --parent <gid>                   # create as a subtask
 aslan subtask <parent-gid> "name" # create a subtask under a parent
 aslan create "name" --dry-run     # print the request body, send nothing
-aslan create "name" --html-notes "<body><h2>Hi</h2></body>"  # rich-text description
+aslan create "name" --notes "<body><h2>Hi</h2></body>"  # rich-text description
 aslan create "name" --field <field-gid>:<value>      # set a custom field
 aslan create "name" --goal "Lead the Category"       # set the goal field by name
 aslan subtasks <gid>              # list a task's subtasks
@@ -151,12 +151,37 @@ python3 -m unittest discover -s tests
 - `set` edits an existing task in one PUT. It uses presence, not truthiness, so
   you can explicitly clear: `--assignee ""` unassigns, `--due ""` clears the due
   date, `--notes ""` empties the description. `--name` can't be empty.
-- `--notes` writes a plain-text description; `--html-notes` writes the same field
-  as Asana rich text so links, lists, and emphasis render. The two are mutually
-  exclusive. The value must be a single `<body>...</body>` element wrapping
-  Asana's supported HTML subset — aslan passes it through verbatim and only
-  guards that the `<body>` wrapper is present, since a bare fragment gets an
-  opaque HTTP 400. Works on `create`, `subtask`, and `set`.
+- `--notes` takes one value in either shape, so a caller never has to pick a
+  flag. Plain text is escaped and sent as rich text — it lands byte-identical
+  (only CRLF collapses to LF). A value wrapped in a single `<body>...</body>`
+  element is treated as markup you own, so links, lists, and emphasis render.
+  Works on `create`, `subtask`, and `set`; `--notes ""` still empties it.
+- Asana's rich-text subset is small, and it rejects everything else with a bare
+  "XML is invalid" that never names the tag — so aslan checks locally and does,
+  before anything is sent. Supported: `<h1>`–`<h3>`, `<strong>`/`<b>`,
+  `<em>`/`<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<blockquote>`,
+  `<ul>`/`<ol>`/`<li>`, `<a>`, `<hr>`, `<span>`, `<table>`/`<tr>`/`<td>`.
+  Mis-nested, unclosed, and orphaned tags are caught too, since Asana answers
+  those with the same opaque error.
+- aslan validates markup but never rewrites it — what you pass is what Asana
+  gets, byte for byte, including whitespace, entities and void-tag spelling.
+  Anything it can't pass through safely is an error naming the fix, never a
+  silent edit: comments, CDATA, processing instructions, `<!DOCTYPE>`,
+  duplicate or valueless attributes, and a bare `<` in text are all rejected,
+  because Asana rejects them too. A bare `&` is fine — Asana escapes it itself.
+- The check is a fast local filter for the mistakes callers actually make, not
+  a full XML validator. It's built on stdlib `HTMLParser`, which quietly repairs
+  some malformed syntax (`</b bogus>`, unquoted attribute values), so a few
+  exotic shapes still reach Asana and come back with its own error. Matching XML
+  exactly would mean writing a parser, which is more than a task CLI should own.
+- In particular `<p>` and `<br>` are rejected, not converted: Asana has no
+  paragraph tag (a paragraph is a literal blank line), and it inserts its own
+  breaks around headings, lists and quotes — and not uniformly, a list is
+  indented with no break before it while a heading breaks on both sides. So
+  converting `<p>` correctly would mean modelling Asana's renderer. That's a
+  document converter, not an Asana client.
+- `task --json` returns `html_notes` alongside `notes`, so a description can be
+  read back in the shape `--notes` writes it.
 - `delete` refuses to run without `--yes` (the task moves to Asana's trash).
 - `projects`, `users`, and `fields` exist so an agent can resolve human names to
   the gids that `create`/`set` need for `--project`, `--assignee`, and `--field`.
