@@ -49,10 +49,15 @@ aslan whoami
 
 ## Configure
 
-Set your workspace once in your shell (required for `my-tasks`, `search`, and
-`digest`). It's a global flag too — `--workspace <gid>` before the subcommand:
+Commands that list or search across a workspace (`my-tasks`, `search`,
+`digest`, `projects`, `users`, workspace `fields`, and name resolution for
+`--assignee`/`--project`/`--goal`) need a workspace. **If your token has just
+one workspace, aslan picks it automatically — no config needed.** With more
+than one, set it once in your shell (or pass `--workspace <gid>` before the
+subcommand); run `aslan workspaces` to see the gids:
 
 ```sh
+aslan workspaces                        # name -> gid, one per line
 export ASANA_WORKSPACE=<your-workspace-gid>
 ```
 
@@ -60,7 +65,7 @@ export ASANA_WORKSPACE=<your-workspace-gid>
 |--------------------|---------|----------------------------------------------------------------|
 | `ASANA_PAT`        | (unset) | token; populate securely at runtime (see Auth)                 |
 | `ASANA_PAT_CMD`    | (unset) | command that prints the token to stdout, used if `ASANA_PAT` is unset |
-| `ASANA_WORKSPACE`  | (unset) | workspace gid; required for `my-tasks` / `search` / `digest`   |
+| `ASANA_WORKSPACE`  | (unset) | workspace gid; auto-selected if the token has exactly one, else set it |
 | `ASANA_USER`       | `me`    | task owner for `my-tasks` / `digest`                           |
 | `ASANA_GOAL_FIELD` | (unset) | custom-field name surfaced inline by `my-tasks` / `task`; off if unset |
 
@@ -68,6 +73,7 @@ export ASANA_WORKSPACE=<your-workspace-gid>
 
 ```sh
 aslan whoami                      # token owner (name, gid, email)
+aslan workspaces                  # workspaces the token can access (name -> gid)
 aslan my-tasks                    # tasks assigned to me
 aslan my-tasks --open             # incomplete only
 aslan task <gid>                  # one task's detail
@@ -153,6 +159,10 @@ python3 -m unittest discover -s tests
 - `delete` refuses to run without `--yes` (the task moves to Asana's trash).
 - `projects`, `users`, and `fields` exist so an agent can resolve human names to
   the gids that `create`/`set` need for `--project`, `--assignee`, and `--field`.
+- `workspaces` lists the workspaces the token can access. A single-workspace
+  token is auto-selected everywhere a workspace is needed, so `ASANA_WORKSPACE`
+  is only required when the token spans several — aslan then errors with the
+  list of choices rather than guessing.
 - `my-tasks` surfaces the custom field named by `ASANA_GOAL_FIELD` inline when
   the task has one.
 - `digest` aggregates the activity feed of each task assigned to you into one

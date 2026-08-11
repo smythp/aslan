@@ -242,26 +242,104 @@ class ResolveNames(unittest.TestCase):
 
     def test_resolve_user_me(self):
         with mock.patch.object(aslan, "ME", "MEGID"):
-            self.assertEqual(aslan._resolve_user("WS", "me"), "MEGID")
+            self.assertEqual(aslan._resolve_user(make_args(workspace="WS"), "me"),
+                             "MEGID")
 
     def test_resolve_user_gid_passthrough(self):
-        self.assertEqual(aslan._resolve_user("WS", "999"), "999")
+        self.assertEqual(aslan._resolve_user(make_args(workspace="WS"), "999"),
+                         "999")
 
     def test_resolve_user_name(self):
         with mock.patch.object(aslan, "_typeahead",
                                lambda *a, **k: [{"gid": "U", "name": "Dana"}]):
-            self.assertEqual(aslan._resolve_user("WS", "Dana"), "U")
+            self.assertEqual(
+                aslan._resolve_user(make_args(workspace="WS"), "Dana"), "U")
 
-    def test_resolve_user_name_needs_workspace(self):
-        with self.assertRaises(SystemExit):
-            aslan._resolve_user("", "Dana")
+    def test_resolve_user_name_auto_selects_sole_workspace(self):
+        # No workspace set + exactly one workspace -> auto-select and resolve.
+        with mock.patch.object(aslan, "_all_workspaces",
+                               lambda: [{"gid": "WS", "name": "Acme"}]), \
+             mock.patch.object(aslan, "_typeahead",
+                               lambda *a, **k: [{"gid": "U", "name": "Dana"}]):
+            self.assertEqual(aslan._resolve_user(make_args(workspace=None),
+                                                 "Dana"), "U")
+
+    def test_resolve_user_name_ambiguous_workspace_errors(self):
+        # No workspace set + several workspaces -> can't pick one, so error.
+        with mock.patch.object(aslan, "_all_workspaces",
+                               lambda: [{"gid": "1", "name": "A"},
+                                        {"gid": "2", "name": "B"}]):
+            with self.assertRaises(SystemExit):
+                aslan._resolve_user(make_args(workspace=None), "Dana")
 
     def test_resolve_project_gid_passthrough(self):
-        self.assertEqual(aslan._resolve_project("WS", "123"), "123")
+        self.assertEqual(aslan._resolve_project(make_args(workspace="WS"), "123"),
+                         "123")
 
-    def test_resolve_project_name_needs_workspace(self):
-        with self.assertRaises(SystemExit):
-            aslan._resolve_project("", "Website")
+    def test_resolve_project_name_ambiguous_workspace_errors(self):
+        with mock.patch.object(aslan, "_all_workspaces",
+                               lambda: [{"gid": "1", "name": "A"},
+                                        {"gid": "2", "name": "B"}]):
+            with self.assertRaises(SystemExit):
+                aslan._resolve_project(make_args(workspace=None), "Website")
+
+
+class WorkspaceResolution(unittest.TestCase):
+    def setUp(self):
+        # _all_workspaces() memoizes into a module global; reset it so each test
+        # starts cold and its patched fetch is what actually runs.
+        self._prev = aslan._WORKSPACES
+        aslan._WORKSPACES = None
+
+    def tearDown(self):
+        aslan._WORKSPACES = self._prev
+
+    def test_explicit_workspace_wins_without_fetch(self):
+        # A set workspace short-circuits: no /workspaces lookup at all.
+        with mock.patch.object(aslan, "_paged",
+                               lambda *a, **k: (_ for _ in ()).throw(
+                                   AssertionError("fetched workspaces"))):
+            self.assertEqual(aslan._ensure_workspace(make_args(workspace="WS")),
+                             "WS")
+
+    def test_auto_selects_sole_workspace_and_caches(self):
+        a = make_args(workspace=None)
+        with mock.patch.object(aslan, "_paged",
+                               lambda *a, **k: [{"gid": "ONLY", "name": "Acme"}]):
+            self.assertEqual(aslan._ensure_workspace(a), "ONLY")
+        self.assertEqual(a.workspace, "ONLY")  # cached back onto args
+
+    def test_fetches_workspaces_only_once(self):
+        calls = []
+
+        def fake(path, params, soft=False):
+            calls.append(path)
+            return [{"gid": "ONLY", "name": "Acme"}]
+
+        with mock.patch.object(aslan, "_paged", fake):
+            aslan._all_workspaces()
+            aslan._all_workspaces()
+        self.assertEqual(calls, ["/workspaces"])
+
+    def test_multiple_workspaces_errors(self):
+        with mock.patch.object(aslan, "_paged",
+                               lambda *a, **k: [{"gid": "1", "name": "A"},
+                                                {"gid": "2", "name": "B"}]):
+            with self.assertRaises(SystemExit):
+                aslan._ensure_workspace(make_args(workspace=None))
+
+    def test_no_workspaces_errors(self):
+        with mock.patch.object(aslan, "_paged", lambda *a, **k: []):
+            with self.assertRaises(SystemExit):
+                aslan._ensure_workspace(make_args(workspace=None))
+
+    def test_cmd_workspaces_lists_name_and_gid(self):
+        with mock.patch.object(aslan, "_paged",
+                               lambda *a, **k: [{"gid": "1", "name": "Acme"},
+                                                {"gid": "2", "name": "Beta"}]):
+            out = run(aslan.cmd_workspaces, make_args(json=False))
+        self.assertIn("Acme  1", out)
+        self.assertIn("Beta  2", out)
 
 
 class ErrorHint(unittest.TestCase):
