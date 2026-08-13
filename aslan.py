@@ -196,7 +196,7 @@ def cmd_whoami(a):
 def cmd_my_tasks(a):
     require_workspace(a)
     params = {
-        "assignee": ME,
+        "assignee": me_user(),
         "workspace": a.workspace,
         "opt_fields": "name,completed,due_on,custom_fields.name,custom_fields.display_value",
         "limit": 100,
@@ -527,6 +527,28 @@ def _base_body(a):
     return body
 
 
+def _ident(raw):
+    # argparse `type=` for every identifier the CLI takes. An unset shell
+    # variable ("$TASK" expanding to nothing) otherwise builds paths like
+    # /tasks//subtasks or sends a padded gid, which Asana answers with an
+    # opaque 404 — or which --dry-run previews as if it were fine. Normalising
+    # once at the boundary beats guarding each of the thirteen call sites.
+    # Not applied to --assignee/--notes/--due, where "" deliberately clears.
+    ident = (raw or "").strip()
+    if not ident:
+        raise argparse.ArgumentTypeError("expected an id, got an empty value")
+    return ident
+
+
+def _workspace_arg(raw):
+    # Unlike the other identifiers, a missing workspace is legal — most commands
+    # don't need one, and require_workspace() already gives a good error where
+    # it matters. So normalise rather than reject: a padded value is stripped,
+    # and a blank one (an exported but empty $ASANA_WORKSPACE) becomes None so
+    # it fails at the command that needs it, not on every command.
+    return (raw or "").strip() or None
+
+
 def _clean_gid(raw, what):
     # An unset shell variable ("$TASK" with nothing in it) would otherwise build
     # a path like /tasks//addFollowers and surface an opaque Asana 404 — or,
@@ -605,6 +627,19 @@ def _looks_like_gid(s):
     return s.isascii() and s.isdigit()
 
 
+def _resolved_gid(gid, kind, query):
+    # A gid that came back from Asana rather than from the caller. Normally
+    # beyond suspicion, but an empty one is silently destructive rather than
+    # merely wrong: `set --assignee Dana` resolving to "" sends assignee:"",
+    # which unassigns the task instead of failing. Cheap to refuse at the one
+    # place resolution produces a gid.
+    gid = (gid or "").strip()
+    if not gid:
+        sys.exit(f"error: Asana returned a {kind} with no id for {query!r}. "
+                 f"Pass a gid directly.")
+    return gid
+
+
 def _pick_one(matches, query, kind):
     # Reduce typeahead candidates to a single gid: an exact (case-insensitive)
     # name match wins; else a lone candidate is taken; else it's ambiguous and
@@ -616,9 +651,9 @@ def _pick_one(matches, query, kind):
     exact = [m for m in matches
              if (m.get("name") or "").strip().lower() == query.strip().lower()]
     if len(exact) == 1:
-        return exact[0]["gid"]
+        return _resolved_gid(exact[0].get("gid"), kind, query)
     if not exact and len(matches) == 1:
-        return matches[0]["gid"]
+        return _resolved_gid(matches[0].get("gid"), kind, query)
     pool = exact or matches
     shown = pool[:10]
     opts = ", ".join(f"{(m.get('name') or '')} ({m['gid']})" for m in shown)
@@ -627,19 +662,27 @@ def _pick_one(matches, query, kind):
              f"Pass a gid to disambiguate.")
 
 
+def me_user():
+    # $ASANA_USER never passes through argparse, so it's the one identifier the
+    # parser boundary can't reach. Exported but blank, it used to be sent as an
+    # empty assignee — accepted as a filter, rejected as a write, and opaque
+    # either way. Every consumer of ME goes through here.
+    me = (ME or "").strip()
+    if not me:
+        sys.exit("error: $ASANA_USER is set but blank, so 'me' has no value. "
+                 "Unset it to use the token owner, or set it to a user gid.")
+    return me
+
+
 def _resolve_user(workspace, s):
     # "me" -> ME; a numeric gid passes through untouched; otherwise resolve a
     # display name via typeahead (which needs a workspace).
+    s = (s or "").strip()
     if s == "me":
-        # $ASANA_USER is the one identifier that never passes through argparse,
-        # so an unset-but-exported override ("") would otherwise be sent as an
-        # empty user and rejected by Asana with no clue which value was at fault.
-        me = (ME or "").strip()
-        if not me:
-            sys.exit("error: 'me' resolved to an empty user — $ASANA_USER is "
-                     "set but blank. Unset it to use the token owner, or set "
-                     "it to a user gid.")
-        return me
+        return me_user()
+    if not s:
+        sys.exit("error: expected a user gid, 'me', or a name (got an empty "
+                 "value).")
     if _looks_like_gid(s):
         return s
     if not workspace:
@@ -650,6 +693,9 @@ def _resolve_user(workspace, s):
 
 def _resolve_project(workspace, s):
     # A numeric gid passes through; otherwise resolve a project name.
+    s = (s or "").strip()
+    if not s:
+        sys.exit("error: expected a project gid or name (got an empty value).")
     if _looks_like_gid(s):
         return s
     if not workspace:
@@ -711,7 +757,7 @@ def _goal_custom_field(workspace, value):
     if not value.strip():
         sys.exit("error: --goal value cannot be empty.")
     field = _resolve_goal_field(workspace)
-    gid = field["gid"]
+    gid = _resolved_gid(field.get("gid"), "custom field", GOAL_FIELD_HINT)
     subtype = field.get("resource_subtype") or field.get("type")
     if subtype in ("enum", "multi_enum"):
         opts = [o for o in (field.get("enum_options") or [])
@@ -948,17 +994,12 @@ def cmd_remove_project(a):
 
 def _collaborators(a):
     # Resolve every positional user to a gid before anything is sent, so a
-    # dry-run previews the exact wire body. Blank values are rejected locally
-    # (as `_clean_parent` does for a parent gid): an unset shell variable would
-    # otherwise reach typeahead as an empty query, which can silently match an
-    # arbitrary lone user instead of erroring.
+    # dry-run previews the exact wire body. Blank and padded values are handled
+    # by _resolve_user, which every other caller also goes through — repeating
+    # the check here only creates a second copy to keep in step.
     out = []
     for raw in a.user:
-        u = (raw or "").strip()
-        if not u:
-            sys.exit("error: collaborator needs a user gid, 'me', or a name "
-                     "(got an empty value).")
-        out.append(_resolve_user(a.workspace, u))
+        out.append(_resolve_user(a.workspace, raw))
     return out
 
 
@@ -1021,7 +1062,8 @@ def cmd_digest(a):
     # NOT the Asana Inbox: no followed-but-unassigned tasks, no @mentions on
     # tasks you're not assigned, no project messages, no read/unread state.
     # Costs one API call per task, so it's scoped to open tasks + a window.
-    params = {"assignee": ME, "workspace": a.workspace, "opt_fields": "name"}
+    params = {"assignee": me_user(), "workspace": a.workspace,
+              "opt_fields": "name"}
     if not a.all:
         params["completed_since"] = "now"
     tasks = _paged("/tasks", params)
@@ -1076,8 +1118,15 @@ def build_parser():
         description="Agent-first Asana CLI. "
                     "Reads print '<name>  <gid>', one per line.")
     p.add_argument("--workspace", default=DEFAULT_WORKSPACE,
-                   help="workspace gid (env ASANA_WORKSPACE; required for my-tasks/search/digest, and to resolve any name to a gid)")
-    sub = p.add_subparsers(dest="cmd", required=True)
+                   type=_workspace_arg,
+                   help="workspace gid (env ASANA_WORKSPACE; required for "
+                        "my-tasks/search/digest, and to resolve any name "
+                        "to a gid)")
+    # Without a metavar argparse inlines all subcommand names into the usage
+    # line and repeats them as the positional display — a 200-column wall that
+    # grows with every command. The per-command list below is the readable
+    # version, one name and summary per line.
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
     w = sub.add_parser("whoami", help="show the token owner")
     w.add_argument("--json", action="store_true")
@@ -1089,25 +1138,25 @@ def build_parser():
     mt.set_defaults(fn=cmd_my_tasks)
 
     t = sub.add_parser("task", help="show one task")
-    t.add_argument("gid")
+    t.add_argument("gid", type=_ident)
     t.add_argument("--json", action="store_true")
     t.set_defaults(fn=cmd_task)
 
     d = sub.add_parser("done", help="mark a task completed")
-    d.add_argument("gid")
+    d.add_argument("gid", type=_ident)
     d.set_defaults(fn=cmd_done)
 
     r = sub.add_parser("reopen", help="mark a task not completed")
-    r.add_argument("gid")
+    r.add_argument("gid", type=_ident)
     r.set_defaults(fn=cmd_reopen)
 
     c = sub.add_parser("comment", help="add a comment (story) to a task")
-    c.add_argument("gid")
+    c.add_argument("gid", type=_ident)
     c.add_argument("text")
     c.set_defaults(fn=cmd_comment)
 
     du = sub.add_parser("due", help="set a task's due date (YYYY-MM-DD)")
-    du.add_argument("gid")
+    du.add_argument("gid", type=_ident)
     du.add_argument("date", help="due date, YYYY-MM-DD")
     du.set_defaults(fn=cmd_due)
 
@@ -1122,10 +1171,11 @@ def build_parser():
                     help="assignee gid, 'me', or a user name to resolve "
                          "(default: unassigned)")
     cr.add_argument("--due", metavar="YYYY-MM-DD", help="due date")
-    cr.add_argument("--project", action="append", metavar="GID|NAME",
+    cr.add_argument("--project", action="append", type=_ident,
+                    metavar="GID|NAME",
                     help="add to a project by gid or name (repeatable); "
                          "top-level tasks only")
-    cr.add_argument("--parent", metavar="GID",
+    cr.add_argument("--parent", type=_ident, metavar="GID",
                     help="create as a subtask of this parent task gid")
     cr.add_argument("--field", action="append", metavar="GID:VALUE",
                     help="set a custom field, <field_gid>:<value> (repeatable); "
@@ -1140,7 +1190,7 @@ def build_parser():
     cr.set_defaults(fn=cmd_create)
 
     st = sub.add_parser("subtask", help="create a subtask under a parent task")
-    st.add_argument("parent", help="parent task gid")
+    st.add_argument("parent", type=_ident, help="parent task gid")
     st.add_argument("name")
     st.add_argument("--notes", help=NOTES_HELP)
     st.add_argument("--html-notes", dest="html_notes",
@@ -1184,25 +1234,25 @@ def build_parser():
     fl = sub.add_parser(
         "fields",
         help="list custom fields (+ enum options) in the workspace or a project")
-    fl.add_argument("project", nargs="?",
+    fl.add_argument("project", nargs="?", type=_ident,
                     help="project gid to scope to; omit for workspace fields")
     fl.add_argument("--json", action="store_true")
     fl.set_defaults(fn=cmd_fields)
 
     st2 = sub.add_parser("subtasks", help="list a task's subtasks")
-    st2.add_argument("gid")
+    st2.add_argument("gid", type=_ident)
     st2.add_argument("--json", action="store_true")
     st2.set_defaults(fn=cmd_subtasks)
 
     cm = sub.add_parser("comments", help="read a task's comments (stories)")
-    cm.add_argument("gid")
+    cm.add_argument("gid", type=_ident)
     cm.add_argument("--all", action="store_true",
                     help="include system events, not just human comments")
     cm.add_argument("--json", action="store_true")
     cm.set_defaults(fn=cmd_comments)
 
     dl = sub.add_parser("delete", help="delete a task (needs --yes to confirm)")
-    dl.add_argument("gid")
+    dl.add_argument("gid", type=_ident)
     dl.add_argument("--yes", action="store_true",
                     help="confirm the deletion (required to actually delete)")
     dl.add_argument("--dry-run", action="store_true",
@@ -1214,7 +1264,7 @@ def build_parser():
         "set",
         help="update fields on an existing task (name/assignee/notes/due/"
              "field/goal); \"\" clears assignee or due")
-    se.add_argument("gid")
+    se.add_argument("gid", type=_ident)
     se.add_argument("--name", help="rename the task (cannot be empty)")
     se.add_argument("--assignee",
                     help="assignee gid, 'me', or name; \"\" unassigns")
@@ -1233,8 +1283,8 @@ def build_parser():
 
     ap = sub.add_parser("add-project",
                         help="add a task to a project")
-    ap.add_argument("gid", help="task gid")
-    ap.add_argument("project", help="project gid")
+    ap.add_argument("gid", type=_ident, help="task gid")
+    ap.add_argument("project", type=_ident, help="project gid")
     ap.add_argument("--dry-run", action="store_true",
                     help="show the call, send nothing")
     ap.add_argument("--json", action="store_true")
@@ -1242,8 +1292,8 @@ def build_parser():
 
     rp = sub.add_parser("remove-project",
                         help="remove a task from a project")
-    rp.add_argument("gid", help="task gid")
-    rp.add_argument("project", help="project gid")
+    rp.add_argument("gid", type=_ident, help="task gid")
+    rp.add_argument("project", type=_ident, help="project gid")
     rp.add_argument("--dry-run", action="store_true",
                     help="show the call, send nothing")
     rp.add_argument("--json", action="store_true")
@@ -1252,8 +1302,8 @@ def build_parser():
     ac = sub.add_parser(
         "add-collaborator",
         help="add collaborators (Asana's task 'followers') to a task")
-    ac.add_argument("gid", help="task gid")
-    ac.add_argument("user", nargs="+", metavar="GID|NAME|me",
+    ac.add_argument("gid", type=_ident, help="task gid")
+    ac.add_argument("user", nargs="+", type=_ident, metavar="GID|NAME|me",
                     help="one or more collaborators: user gid, 'me', or a "
                          "user name (a name needs $ASANA_WORKSPACE or "
                          "`aslan --workspace GID ...` before the subcommand, "
@@ -1268,8 +1318,8 @@ def build_parser():
     rc = sub.add_parser(
         "remove-collaborator",
         help="remove collaborators (Asana's task 'followers') from a task")
-    rc.add_argument("gid", help="task gid")
-    rc.add_argument("user", nargs="+", metavar="GID|NAME|me",
+    rc.add_argument("gid", type=_ident, help="task gid")
+    rc.add_argument("user", nargs="+", type=_ident, metavar="GID|NAME|me",
                     help="one or more collaborators: user gid, 'me', or a "
                          "user name (a name needs $ASANA_WORKSPACE or "
                          "`aslan --workspace GID ...` before the subcommand, "

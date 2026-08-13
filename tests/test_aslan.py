@@ -8,7 +8,9 @@ Asana API or needs a token. Run with:
     python3 -m unittest discover -s tests
     python3 tests/test_aslan.py
 """
+import argparse
 import io
+import json
 import os
 import sys
 import types
@@ -561,6 +563,22 @@ class Requests(unittest.TestCase):
         self.assertEqual((method, path), ("PUT", "/tasks/G"))
         self.assertEqual(body, {"html_notes": "<body>hi</body>"})
 
+    def test_task_json_passes_through_raw_followers(self):
+        # The human view renders a collaborators block; --json must carry the
+        # raw array, since that's what an agent reads back to edit.
+        payload = {"gid": "G", "name": "T",
+                   "followers": [{"gid": "U1", "name": "Dana"}]}
+
+        def fake(method, path, params=None, body=None, soft=False):
+            self.calls.append((method, path, params, body))
+            return {"data": payload}
+
+        buf = io.StringIO()
+        with mock.patch.object(aslan, "call", fake), redirect_stdout(buf):
+            aslan.cmd_task(make_args(gid="G", json=True))
+        self.assertEqual(json.loads(buf.getvalue())["followers"],
+                         [{"gid": "U1", "name": "Dana"}])
+
     def test_task_reads_back_html_notes(self):
         # The round trip this change exists to close: drop html_notes from
         # opt_fields and an agent editing a description silently loses markup.
@@ -695,6 +713,17 @@ class Requests(unittest.TestCase):
                 fn(make_args(gid="", project="123", dry_run=True))
         self.assertEqual(self.calls, [])
 
+    def test_my_tasks_and_digest_also_refuse_a_blank_asana_user(self):
+        # These read ME directly instead of going through _resolve_user, so an
+        # earlier fix to the resolver alone left them sending an empty assignee.
+        for fn in (aslan.cmd_my_tasks, aslan.cmd_digest):
+            with mock.patch.object(aslan, "ME", "  "):
+                with self.assertRaises(SystemExit) as cm:
+                    fn(make_args(workspace="WS", open=False, days=7,
+                                 comments_only=False))
+                self.assertIn("ASANA_USER", str(cm.exception))
+        self.assertEqual(self.calls, [])
+
     def test_blank_asana_user_is_refused_not_sent(self):
         # $ASANA_USER never passes through argparse, so an exported-but-empty
         # override reached the wire as an empty user id.
@@ -703,6 +732,70 @@ class Requests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm:
                     aslan._resolve_user("WS", "me")
                 self.assertIn("ASANA_USER", str(cm.exception))
+
+    def test_goal_field_gid_from_asana_is_validated(self):
+        # The third place a gid arrives from Asana rather than the caller. It
+        # had the guard but no test: removing it here alone left the suite
+        # green, which is exactly the gap mutation testing is supposed to close.
+        blank = {"gid": "", "name": "Goal", "resource_subtype": "text"}
+        with mock.patch.object(aslan, "_resolve_goal_field", lambda ws: blank):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._goal_custom_field("WS", "Lead the Category")
+            self.assertIn("no id", str(cm.exception))
+        padded = {"gid": "  F9  ", "name": "Goal", "resource_subtype": "text"}
+        with mock.patch.object(aslan, "_resolve_goal_field", lambda ws: padded):
+            self.assertEqual(aslan._goal_custom_field("WS", "Lead"),
+                             {"F9": "Lead"})
+
+    def test_resolved_gid_refuses_empty_and_strips_padding(self):
+        # A gid from Asana, not from the caller. An empty one is silently
+        # destructive rather than merely wrong: assignee "" unassigns.
+        with mock.patch.object(aslan, "_typeahead",
+                               lambda *a, **k: [{"gid": "", "name": "Dana"}]):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._resolve_user("WS", "Dana")
+            self.assertIn("no id", str(cm.exception))
+        with mock.patch.object(aslan, "_typeahead",
+                               lambda *a, **k: [{"gid": " U9 ", "name": "Dana"}]):
+            self.assertEqual(aslan._resolve_user("WS", "Dana"), "U9")
+
+    def test_resolved_gid_guard_covers_the_lone_match_branch(self):
+        # _pick_one returns a gid from two places. The one above is the exact
+        # name match; this is the sole-candidate fallback, where the query does
+        # NOT equal the name — so an assertion using a matching name misses it.
+        with mock.patch.object(aslan, "_typeahead",
+                               lambda *a, **k: [{"gid": "", "name": "Dana S"}]):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._resolve_user("WS", "Dan")
+            self.assertIn("no id", str(cm.exception))
+        with mock.patch.object(aslan, "_typeahead",
+                               lambda *a, **k: [{"gid": " U9 ", "name": "Dana S"}]):
+            self.assertEqual(aslan._resolve_user("WS", "Dan"), "U9")
+
+    def test_custom_field_gid_is_stripped(self):
+        # --field GID:VALUE hides an identifier inside a composite argument, so
+        # parser introspection can't see it; it needs its own assertion.
+        self.assertEqual(aslan._custom_fields(["  F9  :VALUE"]),
+                         {"F9": "VALUE"})
+        self.assertEqual(aslan._custom_fields(["F9:  spaced value  "]),
+                         {"F9": "  spaced value  "})
+        for bad in ("   :V", ":V"):
+            with self.assertRaises(SystemExit):
+                aslan._custom_fields([bad])
+
+    def test_resolve_user_strips_before_deciding_gid_or_name(self):
+        # A padded gid used to miss the gid check and get sent to typeahead as
+        # a name; --assignee can't use the parser boundary because "" clears.
+        self.assertEqual(aslan._resolve_user("WS", "  456  "), "456")
+        with mock.patch.object(aslan, "ME", "789"):
+            self.assertEqual(aslan._resolve_user("WS", "  me  "), "789")
+        with self.assertRaises(SystemExit):
+            aslan._resolve_user("WS", "   ")
+
+    def test_resolve_project_strips_and_refuses_blank(self):
+        self.assertEqual(aslan._resolve_project("WS", "  456  "), "456")
+        with self.assertRaises(SystemExit):
+            aslan._resolve_project("WS", "   ")
 
     def test_padded_asana_user_is_stripped(self):
         with mock.patch.object(aslan, "ME", "  456  "):
@@ -989,6 +1082,97 @@ class ParserWiring(unittest.TestCase):
         self.assertEqual(ns.html_notes, "<body>b</body>")
         self.assertIsNone(ns.notes)
 
+    # Identifier-shaped destinations. Anything named like an id must be
+    # normalised at the boundary; "workspace" is normalised to None instead of
+    # rejected, and the clearing flags are excluded on purpose.
+    ID_DESTS = {"gid", "parent", "project", "user"}
+    NOT_IDS = {"assignee", "notes", "due", "name", "query", "text", "date",
+               "field", "goal", "workspace"}
+
+    def _id_actions(self):
+        # Derived from the parser, not hard-coded: a hand-written list is what
+        # let --project, fields' project and --workspace slip through before.
+        p = aslan.build_parser()
+        subs = [a for a in p._actions if isinstance(a, argparse._SubParsersAction)]
+        out = []
+        for name, sp in subs[0].choices.items():
+            for act in sp._actions:
+                if act.dest in self.ID_DESTS:
+                    out.append((name, sp, act))
+        return out
+
+    def test_every_identifier_destination_is_covered(self):
+        # Guards against a new command adding an unvalidated identifier.
+        found = {act.dest for _n, _sp, act in self._id_actions()}
+        self.assertTrue(self.ID_DESTS.issubset(found), found)
+        for name, _sp, act in self._id_actions():
+            self.assertIs(act.type, aslan._ident,
+                          f"{name}: {act.dest} bypasses the boundary check")
+
+    def test_no_identifier_destination_was_misclassified(self):
+        # Every value-taking argument must be knowingly an id or knowingly not.
+        # Booleans and counts are skipped structurally rather than by name, so
+        # a new flag doesn't need this test edited.
+        p = aslan.build_parser()
+        subs = [a for a in p._actions if isinstance(a, argparse._SubParsersAction)]
+        known = self.ID_DESTS | self.NOT_IDS | {"html_notes"}
+        for name, sp in subs[0].choices.items():
+            for act in sp._actions:
+                if act.dest in ("help", "cmd", "fn") or act.nargs == 0:
+                    continue          # --help, defaults, and store_true flags
+                if act.type is int:
+                    continue          # --days / --limit
+                self.assertIn(act.dest, known,
+                              f"{name}: unclassified argument {act.dest!r} — "
+                              f"decide whether it is an identifier")
+
+    def test_every_identifier_argument_rejects_a_blank_value(self):
+        # An unset "$TASK" used to build /tasks//subtasks and, under --dry-run,
+        # print a malformed preview and exit 0. Validated once at the boundary
+        # rather than at each call site.
+        for _name, _sp, act in self._id_actions():
+            for blank in ("", "   "):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    act.type(blank)
+
+    def test_workspace_is_normalised_rather_than_rejected(self):
+        # Most commands don't need a workspace, so a blank one must not fail
+        # every command — it becomes None and fails where it's required.
+        p = aslan.build_parser()
+        self.assertEqual(p.parse_args(["--workspace", " WS ", "projects"])
+                         .workspace, "WS")
+        self.assertIsNone(p.parse_args(["--workspace", "  ", "projects"])
+                          .workspace)
+
+    def test_identifier_arguments_are_stripped(self):
+        p = aslan.build_parser()
+        ns = p.parse_args(["task", "  123  "])
+        self.assertEqual(ns.gid, "123")
+        ns = p.parse_args(["add-collaborator", " 1 ", " 2 ", " 3 "])
+        self.assertEqual((ns.gid, ns.user), ("1", ["2", "3"]))
+
+    def test_clearing_flags_still_accept_empty(self):
+        # --assignee "" unassigns and --notes "" empties: the boundary check
+        # must not be applied where "" is a meaningful value.
+        p = aslan.build_parser()
+        ns = p.parse_args(["set", "G", "--assignee", "", "--notes", ""])
+        self.assertEqual((ns.assignee, ns.notes), ("", ""))
+
+    def test_help_output_stays_readable_width(self):
+        # argparse inlines every subcommand name into usage unless given a
+        # metavar, which grew to 207 columns — unreadable in a terminal and
+        # worse through a screen reader. Every new command made it longer.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit):
+                aslan.build_parser().parse_args(["--help"])
+        text = buf.getvalue()
+        longest = max(len(ln) for ln in text.splitlines())
+        self.assertLess(longest, 100, f"widest help line is {longest} cols")
+        # ...and the commands are still discoverable, one per line.
+        for name in ("whoami", "add-collaborator", "set", "digest"):
+            self.assertIn(name, text)
+
     def test_all_subcommands_parse(self):
         p = aslan.build_parser()
         argvs = [
@@ -1018,10 +1202,31 @@ class ParserWiring(unittest.TestCase):
         self.assertIs(ns2.fn, aslan.cmd_remove_collaborator)
 
     def test_collaborator_requires_at_least_one_user(self):
+        # Both verbs: asserting only `add` left `remove` free to become
+        # nargs="*" and send {"followers": []} — a request that changes
+        # nothing while reporting success.
         p = aslan.build_parser()
-        # redirect_stderr keeps argparse's usage dump out of the test report.
+        for cmd in ("add-collaborator", "remove-collaborator"):
+            # redirect_stderr keeps argparse's usage dump out of the report.
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                p.parse_args([cmd, "G"])  # nargs="+" needs one
+
+    def test_collaborator_flag_defaults_and_presence(self):
+        # Asserting only that a flag can be SET leaves its default free to
+        # flip. A --dry-run defaulting to True would turn every collaborator
+        # command into a preview that reports success and writes nothing.
+        p = aslan.build_parser()
+        for cmd in ("add-collaborator", "remove-collaborator"):
+            off = p.parse_args([cmd, "G", "U1"])
+            self.assertEqual((off.dry_run, off.json), (False, False), cmd)
+            on = p.parse_args([cmd, "G", "U1", "--dry-run", "--json"])
+            self.assertEqual((on.dry_run, on.json), (True, True), cmd)
+
+    def test_a_subcommand_is_required(self):
+        # Inherited gap: without this, required=False would make a bare `aslan`
+        # dispatch on a missing fn instead of printing usage.
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            p.parse_args(["add-collaborator", "G"])  # nargs="+" needs one
+            aslan.build_parser().parse_args([])
 
     def test_collaborator_flags_after_users(self):
         ns = aslan.build_parser().parse_args(
