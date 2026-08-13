@@ -6,9 +6,10 @@ Auth: an Asana PAT, resolved once at runtime, in order:
   2. $ASANA_PAT_CMD — a command that prints the token to stdout
      (e.g. `op read op://Private/Asana/token`)
 
-Scope: set $ASANA_WORKSPACE to your workspace gid (required for commands
-that list or search across a workspace). "me" is the token owner
-(override: $ASANA_USER).
+Scope: commands that list or search across a workspace need one. It's
+auto-selected when the token has exactly one workspace; otherwise set
+$ASANA_WORKSPACE to a gid (see `aslan workspaces`) or pass --workspace.
+"me" is the token owner (override: $ASANA_USER).
 
 Output is plain text, one item per line ("<name>  <gid>"), stable and easy
 for an agent to parse. Pass --json on read commands for JSON output.
@@ -32,6 +33,7 @@ ME = os.environ.get("ASANA_USER", "me")
 GOAL_FIELD_HINT = os.environ.get("ASANA_GOAL_FIELD", "")  # set to a field name to surface it inline
 
 _TOKEN = None
+_WORKSPACES = None  # cache for _all_workspaces(); populated once per invocation
 
 
 def token():
@@ -139,10 +141,37 @@ def _paged(path, params, soft=False):
         params["offset"] = off
 
 
+def _all_workspaces():
+    # The workspaces this token can see, fetched once and cached. Used both by
+    # the `workspaces` command and by auto-selection, so a single invocation
+    # never hits /workspaces more than once.
+    global _WORKSPACES
+    if _WORKSPACES is None:
+        _WORKSPACES = _paged("/workspaces", {"opt_fields": "name"}) or []
+    return _WORKSPACES
+
+
+def _ensure_workspace(a):
+    # Resolve the workspace gid to operate in: the one already set (via
+    # $ASANA_WORKSPACE or --workspace) wins; otherwise, if the token has
+    # exactly one workspace, auto-select it. Anything else is an error listing
+    # the choices. The result is cached back onto `a` so a command that needs
+    # the workspace more than once resolves it just once.
+    if a.workspace:
+        return a.workspace
+    ws = _all_workspaces()
+    if len(ws) == 1:
+        a.workspace = ws[0]["gid"]
+        return a.workspace
+    if not ws:
+        sys.exit("error: this token can't see any workspaces.")
+    opts = ", ".join(f"{w.get('name','')} ({w['gid']})" for w in ws)
+    sys.exit("error: multiple workspaces — set $ASANA_WORKSPACE, or pass "
+             f"--workspace <gid> before the subcommand. Choices: {opts}")
+
+
 def require_workspace(a):
-    if not a.workspace:
-        sys.exit("error: no workspace — set $ASANA_WORKSPACE, or pass "
-                 "--workspace <gid> before the subcommand.")
+    _ensure_workspace(a)
 
 
 def _parse_date(s):
@@ -189,6 +218,18 @@ def cmd_whoami(a):
         print(json.dumps(d, indent=2))
         return
     print(f"{d.get('name','?')}  {d['gid']}  {d.get('email','')}")
+
+
+def cmd_workspaces(a):
+    data = _all_workspaces()
+    if a.json:
+        print(json.dumps(data, indent=2))
+        return
+    if not data:
+        print("(no workspaces)")
+        return
+    for w in data:
+        print(f"{w.get('name','')}  {w['gid']}")
 
 
 def cmd_my_tasks(a):
@@ -292,7 +333,7 @@ def _base_body(a):
         body["notes"] = a.notes
     if a.assignee:
         # "me" (via ME/$ASANA_USER), a gid, or a name resolved by typeahead.
-        body["assignee"] = _resolve_user(a.workspace, a.assignee)
+        body["assignee"] = _resolve_user(a, a.assignee)
     if a.due:
         body["due_on"] = _parse_date(a.due)
     cf = _custom_fields(a.field)
@@ -348,7 +389,7 @@ def cmd_create(a):
     require_workspace(a)
     body["workspace"] = a.workspace
     if a.project:
-        body["projects"] = [_resolve_project(a.workspace, p) for p in a.project]
+        body["projects"] = [_resolve_project(a, p) for p in a.project]
     _emit_created(a, "/tasks", body)
 
 
@@ -397,27 +438,24 @@ def _pick_one(matches, query, kind):
              f"Pass a gid to disambiguate.")
 
 
-def _resolve_user(workspace, s):
+def _resolve_user(a, s):
     # "me" -> ME; a numeric gid passes through untouched; otherwise resolve a
-    # display name via typeahead (which needs a workspace).
+    # display name via typeahead, which needs a workspace (auto-selected if the
+    # token has just one). Only the name path forces workspace resolution, so a
+    # gid/"me" assignee on a subtask never triggers a /workspaces lookup.
     if s == "me":
         return ME
     if _looks_like_gid(s):
         return s
-    if not workspace:
-        sys.exit("error: resolving an assignee by name needs a workspace — "
-                 "set $ASANA_WORKSPACE, or pass a user gid.")
-    return _pick_one(_typeahead(workspace, "user", s), s, "user")
+    return _pick_one(_typeahead(_ensure_workspace(a), "user", s), s, "user")
 
 
-def _resolve_project(workspace, s):
-    # A numeric gid passes through; otherwise resolve a project name.
+def _resolve_project(a, s):
+    # A numeric gid passes through; otherwise resolve a project name (needs a
+    # workspace, auto-selected if the token has just one).
     if _looks_like_gid(s):
         return s
-    if not workspace:
-        sys.exit("error: resolving a project by name needs a workspace — "
-                 "set $ASANA_WORKSPACE, or pass a project gid.")
-    return _pick_one(_typeahead(workspace, "project", s), s, "project")
+    return _pick_one(_typeahead(_ensure_workspace(a), "project", s), s, "project")
 
 
 def cmd_search(a):
@@ -649,7 +687,7 @@ def cmd_set(a):
         if a.assignee == "":
             body["assignee"] = None
         else:
-            body["assignee"] = _resolve_user(a.workspace, a.assignee)
+            body["assignee"] = _resolve_user(a, a.assignee)
     if a.notes is not None:
         body["notes"] = a.notes
     if getattr(a, "html_notes", None) is not None:
@@ -789,12 +827,18 @@ def build_parser():
         description="Agent-first Asana CLI. "
                     "Reads print '<name>  <gid>', one per line.")
     p.add_argument("--workspace", default=DEFAULT_WORKSPACE,
-                   help="workspace gid (env ASANA_WORKSPACE; required for my-tasks/search/digest)")
+                   help="workspace gid (env ASANA_WORKSPACE); auto-selected "
+                        "when the token has exactly one workspace")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     w = sub.add_parser("whoami", help="show the token owner")
     w.add_argument("--json", action="store_true")
     w.set_defaults(fn=cmd_whoami)
+
+    ws = sub.add_parser("workspaces",
+                        help="list workspaces the token can access (name -> gid)")
+    ws.add_argument("--json", action="store_true")
+    ws.set_defaults(fn=cmd_workspaces)
 
     mt = sub.add_parser("my-tasks", help="tasks assigned to me")
     mt.add_argument("--open", action="store_true", help="incomplete tasks only")
