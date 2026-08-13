@@ -23,9 +23,9 @@ import aslan  # noqa: E402
 def make_args(**over):
     """A namespace with every attribute the command functions may read."""
     base = dict(name=None, notes=None, html_notes=None, assignee=None, due=None,
-                field=None, goal=None, parent=None, project=None, workspace="WS",
-                gid="TASK", dry_run=False, json=False, yes=False,
-                query=None, all=False)
+                field=None, goal=None, parent=None, project=None, user=None,
+                workspace="WS", gid="TASK", dry_run=False, json=False,
+                yes=False, query=None, all=False)
     base.update(over)
     return types.SimpleNamespace(**base)
 
@@ -632,6 +632,135 @@ class Requests(unittest.TestCase):
     def _boom_typeahead(*a, **k):
         raise AssertionError("typeahead called for a gid")
 
+    def test_add_collaborator_endpoint_and_body(self):
+        with mock.patch.object(aslan, "ME", "MEGID"):
+            aslan.cmd_add_collaborator(make_args(gid="G", user=["me"]))
+        # The task-name prefetch, then the write — same order as add-project.
+        self.assertEqual(self.calls[0][:2], ("GET", "/tasks/G"))
+        method, path, _params, body = self.calls[-1]
+        self.assertEqual((method, path), ("POST", "/tasks/G/addFollowers"))
+        self.assertEqual(body, {"followers": ["MEGID"]})
+
+    def test_remove_collaborator_endpoint_and_body(self):
+        aslan.cmd_remove_collaborator(make_args(gid="G", user=["12345"]))
+        method, path, _params, body = self.calls[-1]
+        self.assertEqual((method, path), ("POST", "/tasks/G/removeFollowers"))
+        self.assertEqual(body, {"followers": ["12345"]})
+
+    def test_add_collaborator_resolves_names_preserving_order(self):
+        seen = []
+
+        def fake_typeahead(workspace, rtype, query, *a, **k):
+            seen.append((rtype, query))
+            return [{"gid": "U9", "name": "Dana"}]
+
+        with mock.patch.multiple(aslan, ME="MEGID",
+                                 _typeahead=fake_typeahead):
+            aslan.cmd_add_collaborator(
+                make_args(gid="G", user=["12345", " Dana ", "me"]))
+        self.assertEqual(self.calls[-1][3],
+                         {"followers": ["12345", "U9", "MEGID"]})
+        # Only the name needed resolving: the gid and "me" short-circuit, and
+        # the name is stripped before it's sent to typeahead.
+        self.assertEqual(seen, [("user", "Dana")])
+
+    def test_add_collaborator_gid_skips_typeahead(self):
+        with mock.patch.object(aslan, "_typeahead", self._boom_typeahead):
+            aslan.cmd_add_collaborator(make_args(gid="G", user=["12345"]))
+        self.assertEqual(self.calls[-1][3], {"followers": ["12345"]})
+
+    def test_collaborator_blank_user_makes_no_call(self):
+        # An unset shell variable must be refused before any network, not sent
+        # as an empty typeahead query.
+        for bad in ([""], ["   "], ["12345", ""]):
+            with self.assertRaises(SystemExit):
+                aslan.cmd_add_collaborator(make_args(gid="G", user=bad))
+            self.assertEqual(self.calls, [])
+
+    def test_collaborator_blank_task_gid_makes_no_call(self):
+        # An unset "$TASK" would otherwise build /tasks//addFollowers, which
+        # under --dry-run printed a malformed preview and exited 0 as if fine.
+        for fn in (aslan.cmd_add_collaborator, aslan.cmd_remove_collaborator):
+            for bad in ("", "   "):
+                with self.assertRaises(SystemExit):
+                    fn(make_args(gid=bad, user=["111"]))
+                with self.assertRaises(SystemExit):
+                    fn(make_args(gid=bad, user=["111"], dry_run=True))
+        self.assertEqual(self.calls, [])
+
+    def test_project_membership_blank_task_gid_makes_no_call(self):
+        # Same guard, same reason — the hole was repo-wide, not new here.
+        for fn in (aslan.cmd_add_project, aslan.cmd_remove_project):
+            with self.assertRaises(SystemExit):
+                fn(make_args(gid="", project="123", dry_run=True))
+        self.assertEqual(self.calls, [])
+
+    def test_blank_asana_user_is_refused_not_sent(self):
+        # $ASANA_USER never passes through argparse, so an exported-but-empty
+        # override reached the wire as an empty user id.
+        for bad in ("", "   "):
+            with mock.patch.object(aslan, "ME", bad):
+                with self.assertRaises(SystemExit) as cm:
+                    aslan._resolve_user("WS", "me")
+                self.assertIn("ASANA_USER", str(cm.exception))
+
+    def test_padded_asana_user_is_stripped(self):
+        with mock.patch.object(aslan, "ME", "  456  "):
+            self.assertEqual(aslan._resolve_user("WS", "me"), "456")
+
+    def test_padded_task_gid_is_cleaned_everywhere_not_just_the_write(self):
+        # The cleaned gid used to reach only the write, so a padded value sent
+        # a malformed preflight GET /tasks/ 123 / before a correct POST.
+        for fn, extra in ((aslan.cmd_add_collaborator, {"user": ["456"]}),
+                          (aslan.cmd_remove_collaborator, {"user": ["456"]}),
+                          (aslan.cmd_add_project, {"project": "789"}),
+                          (aslan.cmd_remove_project, {"project": "789"})):
+            self.calls.clear()
+            run(fn, make_args(gid="  123  ", **extra))
+            for _method, path, _params, _body in self.calls:
+                self.assertNotIn(" ", path, f"{fn.__name__} sent {path!r}")
+
+    def test_add_collaborator_human_output_one_per_line(self):
+        with mock.patch.object(aslan, "call",
+                               lambda *a, **k: {"data": {"gid": "G",
+                                                         "name": "Ship it"}}):
+            out = run(aslan.cmd_add_collaborator,
+                      make_args(gid="G", user=["111", "222"]))
+        self.assertEqual(out.splitlines(),
+                         ["task: Ship it  G",
+                          "added collaborator  111  G",
+                          "added collaborator  222  G"])
+
+    def test_remove_collaborator_human_output_says_removed(self):
+        with mock.patch.object(aslan, "call",
+                               lambda *a, **k: {"data": {"gid": "G",
+                                                         "name": "Ship it"}}):
+            out = run(aslan.cmd_remove_collaborator,
+                      make_args(gid="G", user=["111"]))
+        self.assertIn("removed collaborator  111  G", out)
+
+    def test_add_collaborator_json_envelope(self):
+        import json
+        with mock.patch.multiple(
+                aslan, ME="MEGID",
+                call=lambda *a, **k: {"data": {"gid": "G", "name": "Ship it"}}):
+            out = run(aslan.cmd_add_collaborator,
+                      make_args(gid="G", user=["me", "222"], json=True))
+        self.assertEqual(json.loads(out),
+                         {"gid": "G", "added_collaborators": ["MEGID", "222"],
+                          "name": "Ship it"})
+
+    def test_remove_collaborator_json_envelope(self):
+        import json
+        with mock.patch.object(
+                aslan, "call",
+                lambda *a, **k: {"data": {"gid": "G", "name": "Ship it"}}):
+            out = run(aslan.cmd_remove_collaborator,
+                      make_args(gid="G", user=["222"], json=True))
+        self.assertEqual(json.loads(out),
+                         {"gid": "G", "removed_collaborators": ["222"],
+                          "name": "Ship it"})
+
 
 class DryRunOffline(unittest.TestCase):
     """Dry-run never WRITES. It stays offline too, except where it must resolve
@@ -675,6 +804,44 @@ class DryRunOffline(unittest.TestCase):
             out = run(aslan.cmd_remove_project,
                       make_args(gid="G", project="P", dry_run=True))
         self.assertIn("removeProject", out)
+
+    def test_addcollaborator_dry_run_no_network(self):
+        with mock.patch.object(aslan, "call", self._boom):
+            out = run(aslan.cmd_add_collaborator,
+                      make_args(gid="G", user=["111", "222"], dry_run=True))
+        self.assertEqual(
+            out.strip(),
+            "# dry-run: POST /tasks/G/addFollowers  followers=111,222")
+
+    def test_removecollaborator_dry_run_no_network(self):
+        with mock.patch.object(aslan, "call", self._boom):
+            out = run(aslan.cmd_remove_collaborator,
+                      make_args(gid="G", user=["111"], dry_run=True))
+        self.assertIn("removeFollowers", out)
+
+    def test_addcollaborator_dry_run_json_is_parseable(self):
+        import json
+        with mock.patch.object(aslan, "call", self._boom):
+            out = run(aslan.cmd_add_collaborator,
+                      make_args(gid="G", user=["111", "222"], dry_run=True,
+                                json=True))
+        self.assertEqual(json.loads(out),
+                         {"dry_run": True, "method": "POST",
+                          "path": "/tasks/G/addFollowers",
+                          "body": {"followers": ["111", "222"]}})
+
+    def test_addcollaborator_dry_run_resolves_name_but_no_write(self):
+        # Same documented exception as --assignee: a name costs one read to
+        # resolve, so the preview shows the gid that would be sent.
+        import json
+        with mock.patch.multiple(
+                aslan,
+                _typeahead=lambda *a, **k: [{"gid": "U9", "name": "Dana"}],
+                call=self._boom):
+            out = run(aslan.cmd_add_collaborator,
+                      make_args(gid="G", user=["Dana"], dry_run=True,
+                                json=True))
+        self.assertEqual(json.loads(out)["body"], {"followers": ["U9"]})
 
     def test_create_dry_run_goal_resolves_but_no_write(self):
         # The documented exception: --dry-run --goal READS field defs to resolve
@@ -731,6 +898,50 @@ class ReadCommands(unittest.TestCase):
                         [{"gid": "S", "name": "Sub", "completed": False}])
         self.assertIn("[ ] Sub", out)
         self.assertIn("S", out)
+
+    def _task_out(self, task, args=None):
+        """Run `task` against one canned record; returns (out, opt_params)."""
+        seen = {}
+
+        def fake(method, path, params=None, body=None, soft=False):
+            seen.update(params or {})
+            return {"data": task}
+
+        with mock.patch.object(aslan, "call", fake):
+            out = run(aslan.cmd_task, args or make_args(gid="G"))
+        return out, seen
+
+    def test_task_requests_followers_field(self):
+        _out, params = self._task_out({"gid": "G"})
+        self.assertIn("followers.name", params["opt_fields"])
+
+    def test_task_lists_collaborators_one_per_line(self):
+        out, _ = self._task_out({"gid": "G", "name": "Ship it", "followers": [
+            {"gid": "U1", "name": "Dana Scully"},
+            {"gid": "U2", "name": "Fox Mulder"}]})
+        lines = out.splitlines()
+        self.assertIn("collaborators:", lines)
+        self.assertIn("  Dana Scully  U1", lines)
+        self.assertIn("  Fox Mulder  U2", lines)
+
+    def test_task_collaborators_appended_after_url_before_notes(self):
+        # Additive only: the seven aligned field lines keep their order and
+        # shape, and notes stays last, so an existing caller isn't disturbed.
+        out, _ = self._task_out(
+            {"gid": "G", "name": "Ship it", "notes": "body text",
+             "followers": [{"gid": "U1", "name": "Dana Scully"}]})
+        lines = out.splitlines()
+        self.assertEqual([l.split(":")[0] for l in lines[:7]],
+                         ["name", "gid", "completed", "due", "assignee",
+                          "goal", "url"])
+        self.assertEqual(lines[7], "collaborators:")
+        self.assertEqual(lines[9:], ["notes:", "  body text"])
+
+    def test_task_without_followers_prints_no_collaborator_block(self):
+        out, _ = self._task_out({"gid": "G", "name": "Ship it",
+                                 "followers": []})
+        self.assertNotIn("collaborators", out)
+        self.assertEqual(len(out.splitlines()), 7)
 
     def test_comments_filters_system_events(self):
         stories = [
@@ -791,10 +1002,32 @@ class ParserWiring(unittest.TestCase):
             ["comments", "G", "--all"], ["delete", "G", "--yes"],
             ["set", "G", "--name", "x"], ["add-project", "G", "P"],
             ["remove-project", "G", "P"], ["digest", "--days", "2"],
+            ["add-collaborator", "G", "U1"],
+            ["remove-collaborator", "G", "U1", "U2"],
         ]
         for argv in argvs:
             ns = p.parse_args(argv)
             self.assertTrue(hasattr(ns, "fn"), argv)
+
+    def test_collaborator_takes_many_users_and_routes(self):
+        p = aslan.build_parser()
+        ns = p.parse_args(["add-collaborator", "G", "U1", "Dana Scully", "me"])
+        self.assertEqual((ns.gid, ns.user), ("G", ["U1", "Dana Scully", "me"]))
+        self.assertIs(ns.fn, aslan.cmd_add_collaborator)
+        ns2 = p.parse_args(["remove-collaborator", "G", "U1"])
+        self.assertIs(ns2.fn, aslan.cmd_remove_collaborator)
+
+    def test_collaborator_requires_at_least_one_user(self):
+        p = aslan.build_parser()
+        # redirect_stderr keeps argparse's usage dump out of the test report.
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            p.parse_args(["add-collaborator", "G"])  # nargs="+" needs one
+
+    def test_collaborator_flags_after_users(self):
+        ns = aslan.build_parser().parse_args(
+            ["add-collaborator", "G", "U1", "U2", "--dry-run", "--json"])
+        self.assertEqual((ns.user, ns.dry_run, ns.json),
+                         (["U1", "U2"], True, True))
 
 
 if __name__ == "__main__":

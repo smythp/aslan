@@ -70,7 +70,7 @@ export ASANA_WORKSPACE=<your-workspace-gid>
 aslan whoami                      # token owner (name, gid, email)
 aslan my-tasks                    # tasks assigned to me
 aslan my-tasks --open             # incomplete only
-aslan task <gid>                  # one task's detail
+aslan task <gid>                  # one task's detail (+ collaborators)
 aslan create "name"               # create a top-level task (unassigned)
 aslan create "name" --assignee me --due 2026-07-15   # assign + due date
 aslan create "name" --parent <gid>                   # create as a subtask
@@ -86,6 +86,8 @@ aslan set <gid> --goal "Campaigns"                   # set the goal field on a t
 aslan delete <gid> --yes          # delete a task (--yes required; --dry-run to preview)
 aslan add-project <gid> <proj>    # add a task to a project
 aslan remove-project <gid> <proj> # remove a task from a project
+aslan add-collaborator <gid> me "Dana Scully"      # add collaborators (followers)
+aslan remove-collaborator <gid> <user> [<user>...] # remove collaborators
 aslan done <gid>                  # mark completed (echoes before/after)
 aslan reopen <gid>                # mark not completed
 aslan comment <gid> "text"        # add a comment (story)
@@ -105,10 +107,13 @@ aslan digest --comments-only      # human comments only, skip system events
 aslan digest --all                # include completed tasks too
 ```
 
-Every write command (`create`, `subtask`, `set`, `delete`, `add-project`,
-`remove-project`) takes `--dry-run` to print exactly what it would send without
-touching Asana. `--dry-run` is fully offline (no network) except when combined
-with `--goal`, which must read the field definitions to resolve the option name.
+These write commands (`create`, `subtask`, `set`, `delete`, `add-project`,
+`remove-project`, `add-collaborator`, `remove-collaborator`) take `--dry-run`
+to print exactly what it would send without touching Asana. `--dry-run` is fully
+offline (no network) except when it has to resolve a name to a gid — `--goal`
+reads the field definitions, and a user name given to `--assignee` or
+`add-collaborator`/`remove-collaborator` costs one typeahead read. Those are
+reads; a dry-run never writes.
 
 ## Tests
 
@@ -183,6 +188,14 @@ python3 -m unittest discover -s tests
 - `task --json` returns `html_notes` alongside `notes`, so a description can be
   read back in the shape `--notes` writes it.
 - `delete` refuses to run without `--yes` (the task moves to Asana's trash).
+- `add-collaborator` / `remove-collaborator` manage a task's collaborators —
+  what the API calls **followers** (`POST /tasks/{gid}/addFollowers`, and
+  `removeFollowers`). Take one or more users per call, each a gid, `me`, or a
+  name resolved the same way `--assignee` is (exact match wins over substring;
+  ambiguous names error with the candidates). Resolution happens before the
+  request, so `--dry-run` shows the exact gids that would be sent. A blank user
+  is refused locally rather than sent as an empty lookup. `task <gid>` lists a
+  task's collaborators, so the round trip is `add-collaborator` then `task`.
 - `projects`, `users`, and `fields` exist so an agent can resolve human names to
   the gids that `create`/`set` need for `--project`, `--assignee`, and `--field`.
 - `my-tasks` surfaces the custom field named by `ASANA_GOAL_FIELD` inline when

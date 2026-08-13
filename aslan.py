@@ -224,6 +224,7 @@ def cmd_task(a):
     # description would fetch the flattened plain text and re-post it, silently
     # dropping the markup. The human view stays plain; --json carries both.
     fields = ("name,completed,due_on,notes,html_notes,assignee.name,"
+              "followers.name,"
               "custom_fields.name,custom_fields.display_value,permalink_url")
     d = call("GET", f"/tasks/{a.gid}", {"opt_fields": fields})["data"]
     if a.json:
@@ -236,6 +237,14 @@ def cmd_task(a):
     print(f"assignee:  {(d.get('assignee') or {}).get('name','-')}")
     print(f"goal:      {goal_of(d) or '-'}")
     print(f"url:       {d.get('permalink_url','')}")
+    # Appended after the aligned single-line fields, and only when non-empty, so
+    # the lines an existing caller already parses keep their order and shape.
+    # A block (like notes) rather than a padded label: "collaborators:" is wider
+    # than the 11-column label gutter the fields above share.
+    if d.get("followers"):
+        print("collaborators:")
+        for f in d["followers"]:
+            print(f"  {f.get('name','')}  {f['gid']}")
     if d.get("notes"):
         print("notes:")
         print("  " + d["notes"].replace("\n", "\n  "))
@@ -518,14 +527,18 @@ def _base_body(a):
     return body
 
 
+def _clean_gid(raw, what):
+    # An unset shell variable ("$TASK" with nothing in it) would otherwise build
+    # a path like /tasks//addFollowers and surface an opaque Asana 404 — or,
+    # under --dry-run, print a malformed preview and exit 0 as if it were fine.
+    gid = (raw or "").strip()
+    if not gid:
+        sys.exit(f"error: {what} needs a task gid (got an empty value).")
+    return gid
+
+
 def _clean_parent(raw):
-    # Shared by `create --parent` and `subtask` so both reject an empty/blank
-    # gid with the same clear local error instead of POSTing to /tasks//subtasks
-    # and surfacing an opaque Asana 404.
-    parent = (raw or "").strip()
-    if not parent:
-        sys.exit("error: parent needs a task gid (got an empty value).")
-    return parent
+    return _clean_gid(raw, "parent")
 
 
 def _emit_created(a, path, body):
@@ -618,11 +631,19 @@ def _resolve_user(workspace, s):
     # "me" -> ME; a numeric gid passes through untouched; otherwise resolve a
     # display name via typeahead (which needs a workspace).
     if s == "me":
-        return ME
+        # $ASANA_USER is the one identifier that never passes through argparse,
+        # so an unset-but-exported override ("") would otherwise be sent as an
+        # empty user and rejected by Asana with no clue which value was at fault.
+        me = (ME or "").strip()
+        if not me:
+            sys.exit("error: 'me' resolved to an empty user — $ASANA_USER is "
+                     "set but blank. Unset it to use the token owner, or set "
+                     "it to a user gid.")
+        return me
     if _looks_like_gid(s):
         return s
     if not workspace:
-        sys.exit("error: resolving an assignee by name needs a workspace — "
+        sys.exit("error: resolving a user by name needs a workspace — "
                  "set $ASANA_WORKSPACE, or pass a user gid.")
     return _pick_one(_typeahead(workspace, "user", s), s, "user")
 
@@ -897,8 +918,9 @@ def cmd_set(a):
 
 
 def _project_membership(a, verb, path_op, past):
+    gid = _clean_gid(a.gid, "project")
     body = {"project": a.project}
-    path = f"/tasks/{a.gid}/{path_op}"
+    path = f"/tasks/{gid}/{path_op}"
     if a.dry_run:
         if a.json:
             print(json.dumps({"dry_run": True, "method": "POST",
@@ -906,14 +928,14 @@ def _project_membership(a, verb, path_op, past):
         else:
             print(f"# dry-run: POST {path}  project={a.project}")
         return
-    t = _name(a.gid)
+    t = _name(gid)
     call("POST", path, body=body)
     if a.json:
-        print(json.dumps({"gid": a.gid, verb + "_project": a.project,
+        print(json.dumps({"gid": gid, verb + "_project": a.project,
                           "name": t.get("name", "")}))
         return
-    print(f"task: {t.get('name','')}  {a.gid}")
-    print(f"{past} project  {a.project}  {a.gid}")
+    print(f"task: {t.get('name','')}  {gid}")
+    print(f"{past} project  {a.project}  {gid}")
 
 
 def cmd_add_project(a):
@@ -922,6 +944,57 @@ def cmd_add_project(a):
 
 def cmd_remove_project(a):
     _project_membership(a, "removed", "removeProject", "removed from")
+
+
+def _collaborators(a):
+    # Resolve every positional user to a gid before anything is sent, so a
+    # dry-run previews the exact wire body. Blank values are rejected locally
+    # (as `_clean_parent` does for a parent gid): an unset shell variable would
+    # otherwise reach typeahead as an empty query, which can silently match an
+    # arbitrary lone user instead of erroring.
+    out = []
+    for raw in a.user:
+        u = (raw or "").strip()
+        if not u:
+            sys.exit("error: collaborator needs a user gid, 'me', or a name "
+                     "(got an empty value).")
+        out.append(_resolve_user(a.workspace, u))
+    return out
+
+
+def _follower_membership(a, verb, path_op):
+    # Asana calls these followers; the UI calls them collaborators. aslan's own
+    # prose uses collaborator, while anything that mirrors the wire — the paths,
+    # the request body, the dry-run preview — keeps Asana's word so a preview
+    # can be checked against the API docs.
+    gid = _clean_gid(a.gid, "collaborator")
+    users = _collaborators(a)
+    body = {"followers": users}
+    path = f"/tasks/{gid}/{path_op}"
+    if a.dry_run:
+        if a.json:
+            print(json.dumps({"dry_run": True, "method": "POST",
+                              "path": path, "body": body}))
+        else:
+            print(f"# dry-run: POST {path}  followers={','.join(users)}")
+        return
+    t = _name(gid)
+    call("POST", path, body=body)
+    if a.json:
+        print(json.dumps({"gid": gid, verb + "_collaborators": users,
+                          "name": t.get("name", "")}))
+        return
+    print(f"task: {t.get('name','')}  {gid}")
+    for u in users:
+        print(f"{verb} collaborator  {u}  {gid}")
+
+
+def cmd_add_collaborator(a):
+    _follower_membership(a, "added", "addFollowers")
+
+
+def cmd_remove_collaborator(a):
+    _follower_membership(a, "removed", "removeFollowers")
 
 
 def _cutoff_iso(days):
@@ -1003,7 +1076,7 @@ def build_parser():
         description="Agent-first Asana CLI. "
                     "Reads print '<name>  <gid>', one per line.")
     p.add_argument("--workspace", default=DEFAULT_WORKSPACE,
-                   help="workspace gid (env ASANA_WORKSPACE; required for my-tasks/search/digest)")
+                   help="workspace gid (env ASANA_WORKSPACE; required for my-tasks/search/digest, and to resolve any name to a gid)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     w = sub.add_parser("whoami", help="show the token owner")
@@ -1175,6 +1248,38 @@ def build_parser():
                     help="show the call, send nothing")
     rp.add_argument("--json", action="store_true")
     rp.set_defaults(fn=cmd_remove_project)
+
+    ac = sub.add_parser(
+        "add-collaborator",
+        help="add collaborators (Asana's task 'followers') to a task")
+    ac.add_argument("gid", help="task gid")
+    ac.add_argument("user", nargs="+", metavar="GID|NAME|me",
+                    help="one or more collaborators: user gid, 'me', or a "
+                         "user name (a name needs $ASANA_WORKSPACE or "
+                         "`aslan --workspace GID ...` before the subcommand, "
+                         "and costs a lookup even under --dry-run; every name "
+                         "resolves before any write, so one bad name fails the "
+                         "whole call)")
+    ac.add_argument("--dry-run", action="store_true",
+                    help="show the call, send nothing")
+    ac.add_argument("--json", action="store_true")
+    ac.set_defaults(fn=cmd_add_collaborator)
+
+    rc = sub.add_parser(
+        "remove-collaborator",
+        help="remove collaborators (Asana's task 'followers') from a task")
+    rc.add_argument("gid", help="task gid")
+    rc.add_argument("user", nargs="+", metavar="GID|NAME|me",
+                    help="one or more collaborators: user gid, 'me', or a "
+                         "user name (a name needs $ASANA_WORKSPACE or "
+                         "`aslan --workspace GID ...` before the subcommand, "
+                         "and costs a lookup even under --dry-run; every name "
+                         "resolves before any write, so one bad name fails the "
+                         "whole call)")
+    rc.add_argument("--dry-run", action="store_true",
+                    help="show the call, send nothing")
+    rc.add_argument("--json", action="store_true")
+    rc.set_defaults(fn=cmd_remove_collaborator)
 
     dg = sub.add_parser(
         "digest",
