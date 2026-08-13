@@ -187,6 +187,11 @@ python3 -m unittest discover -s tests
   document converter, not an Asana client.
 - `task --json` returns `html_notes` alongside `notes`, so a description can be
   read back in the shape `--notes` writes it.
+- `--html-notes` still works as a deprecated alias for `--notes` so existing
+  scripts keep running. It's kept off `--help` — a caller reading the help
+  should see one way to write a description — and passing both flags is an
+  error rather than a silent pick. It warns on stderr, leaving stdout clean for
+  `--json`.
 - `delete` refuses to run without `--yes` (the task moves to Asana's trash).
 - `add-collaborator` / `remove-collaborator` manage a task's collaborators —
   what the API calls **followers** (`POST /tasks/{gid}/addFollowers`, and

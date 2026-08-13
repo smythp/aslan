@@ -588,6 +588,36 @@ class Requests(unittest.TestCase):
         self.assertIn("html_notes", params["opt_fields"])
         self.assertIn("notes", params["opt_fields"])
 
+    def test_html_notes_alias_feeds_the_same_field(self):
+        # Kept working so existing scripts don't break, but it writes exactly
+        # what --notes would.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            aslan.cmd_create(make_args(name="T", workspace="WS",
+                                       html_notes="<body>hi</body>"))
+        self.assertEqual(self.calls[-1][3]["html_notes"], "<body>hi</body>")
+        self.assertIn("deprecated", err.getvalue())
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            aslan.cmd_set(make_args(gid="G", html_notes="plain text"))
+        self.assertEqual(self.calls[-1][3],
+                         {"html_notes": "<body>plain text</body>"})
+
+    def test_notes_and_html_notes_together_is_an_error(self):
+        # A caller passing both doesn't know which body it's sending.
+        for fn, args in ((aslan.cmd_create,
+                          make_args(name="N", workspace="WS", notes="a",
+                                    html_notes="<body>b</body>")),
+                         (aslan.cmd_set,
+                          make_args(gid="G", notes="a",
+                                    html_notes="<body>b</body>"))):
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    fn(args)
+            self.assertIn("same field", str(cm.exception))
+        self.assertEqual(self.calls, [])
+
     def test_set_empty_notes_clears_description(self):
         aslan.cmd_set(make_args(gid="G", notes=""))
         self.assertEqual(self.calls[-1][3], {"html_notes": "<body></body>"})
@@ -1065,18 +1095,7 @@ class ParserWiring(unittest.TestCase):
             self.assertEqual(ns.notes, "<body>b</body>")
             self.assertIsNone(ns.html_notes)
 
-    def test_html_notes_flag_is_fatal_with_a_migration(self):
-        # The removed flag stays fatal — it must never quietly feed `notes`
-        # again — but an existing script gets a fix it can act on rather than
-        # argparse's bare "unrecognized arguments".
-        for fn, args in ((aslan.cmd_create, make_args(name="N", html_notes="x")),
-                         (aslan.cmd_set, make_args(gid="G", html_notes="x"))):
-            with self.assertRaises(SystemExit) as cm:
-                fn(args)
-            self.assertIn("--notes", str(cm.exception))
-            self.assertIn("removed", str(cm.exception))
-
-    def test_html_notes_parses_but_never_reaches_a_request(self):
+    def test_html_notes_parses_to_its_own_dest(self):
         p = aslan.build_parser()
         ns = p.parse_args(["create", "N", "--html-notes", "<body>b</body>"])
         self.assertEqual(ns.html_notes, "<body>b</body>")
@@ -1172,6 +1191,17 @@ class ParserWiring(unittest.TestCase):
         # ...and the commands are still discoverable, one per line.
         for name in ("whoami", "add-collaborator", "set", "digest"):
             self.assertIn(name, text)
+    def test_html_notes_is_absent_from_help(self):
+        # It still works, but a caller reading --help must see one way to write
+        # a description, not two.
+        p = aslan.build_parser()
+        subs = [a for a in p._actions
+                if isinstance(a, argparse._SubParsersAction)][0]
+        for name in ("create", "subtask", "set"):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                subs.choices[name].print_help()
+            self.assertNotIn("--html-notes", buf.getvalue(), name)
 
     def test_all_subcommands_parse(self):
         p = aslan.build_parser()

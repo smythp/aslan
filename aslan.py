@@ -438,14 +438,22 @@ def _xml_escape(text):
     return html.escape(text, quote=False)
 
 
-def _check_removed_notes_flag(a):
-    # --html-notes briefly existed as a separate flag for rich text. It's kept
-    # hidden and fatal so an existing script gets a fix it can act on rather
-    # than argparse's bare "unrecognized arguments".
-    if getattr(a, "html_notes", None) is not None:
-        sys.exit("error: --html-notes was removed. Pass the same "
-                 "<body>...</body> value to --notes, which now takes either "
-                 "plain text or Asana rich text.")
+def _legacy_notes(a):
+    # --html-notes was the original name for the rich-text field before --notes
+    # learned to take either shape. It still works so existing scripts keep
+    # running, but it's off the help pages: a caller reading --help should see
+    # one way to write a description, not two. Passing both is a caller that
+    # doesn't know which body it's sending, so that's an error rather than a
+    # silent pick.
+    legacy = getattr(a, "html_notes", None)
+    if legacy is None:
+        return
+    if a.notes is not None:
+        sys.exit("error: --notes and --html-notes set the same field. Pass "
+                 "just --notes, which takes plain text or Asana rich text.")
+    print("note: --html-notes is a deprecated alias for --notes, which now "
+          "takes plain text or Asana rich text.", file=sys.stderr)
+    a.notes = legacy
 
 
 def _notes_html(text):
@@ -512,7 +520,7 @@ def _base_body(a):
     # set is dropped so we never send a field Asana should treat as absent.
     # Notes use presence, not truthiness, so --notes "" means the same empty
     # description here as it does on `set`.
-    _check_removed_notes_flag(a)
+    _legacy_notes(a)
     body = {"name": a.name}
     if a.notes is not None:
         body["html_notes"] = _notes_html(a.notes)
@@ -924,7 +932,7 @@ def cmd_set(a):
     # Update fields on an existing task with one PUT. Uses `is not None` (not
     # truthiness) so a client can explicitly CLEAR a field: --assignee "" or
     # --due "" send null; --notes "" sets empty notes.
-    _check_removed_notes_flag(a)
+    _legacy_notes(a)
     body = {}
     if a.name is not None:
         if not a.name.strip():
