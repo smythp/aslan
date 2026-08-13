@@ -76,6 +76,7 @@ aslan create "name" --assignee me --due 2026-07-15   # assign + due date
 aslan create "name" --parent <gid>                   # create as a subtask
 aslan subtask <parent-gid> "name" # create a subtask under a parent
 aslan create "name" --dry-run     # print the request body, send nothing
+aslan create "name" --html-notes "<body><h2>Hi</h2></body>"  # rich-text description
 aslan create "name" --field <field-gid>:<value>      # set a custom field
 aslan create "name" --goal "Lead the Category"       # set the goal field by name
 aslan subtasks <gid>              # list a task's subtasks
@@ -150,6 +151,12 @@ python3 -m unittest discover -s tests
 - `set` edits an existing task in one PUT. It uses presence, not truthiness, so
   you can explicitly clear: `--assignee ""` unassigns, `--due ""` clears the due
   date, `--notes ""` empties the description. `--name` can't be empty.
+- `--notes` writes a plain-text description; `--html-notes` writes the same field
+  as Asana rich text so links, lists, and emphasis render. The two are mutually
+  exclusive. The value must be a single `<body>...</body>` element wrapping
+  Asana's supported HTML subset — aslan passes it through verbatim and only
+  guards that the `<body>` wrapper is present, since a bare fragment gets an
+  opaque HTTP 400. Works on `create`, `subtask`, and `set`.
 - `delete` refuses to run without `--yes` (the task moves to Asana's trash).
 - `projects`, `users`, and `fields` exist so an agent can resolve human names to
   the gids that `create`/`set` need for `--project`, `--assignee`, and `--field`.

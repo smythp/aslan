@@ -268,11 +268,27 @@ def cmd_due(a):
     print(f"after:  {before.get('name','')}  {a.gid}  due {iso}")
 
 
+def _html_notes(html):
+    # Asana's rich-text description field. The value must be a single
+    # <body>...</body> element wrapping a restricted subset of HTML; aslan
+    # passes it through verbatim so callers own the markup. Guard the common
+    # footgun of sending a bare fragment, which Asana rejects with an opaque
+    # 400.
+    if "<body>" not in html or "</body>" not in html:
+        sys.exit("error: --html-notes must be Asana rich text wrapped in a "
+                 "single <body>...</body> element.")
+    return html
+
+
 def _base_body(a):
     # Fields common to a new task and a new subtask. Anything the user didn't
     # set is dropped so we never send a field Asana should treat as absent.
+    # --notes and --html-notes are mutually exclusive at the parser, so at most
+    # one is set; html_notes wins if present.
     body = {"name": a.name}
-    if a.notes:
+    if getattr(a, "html_notes", None) is not None:
+        body["html_notes"] = _html_notes(a.html_notes)
+    elif a.notes:
         body["notes"] = a.notes
     if a.assignee:
         # "me" (via ME/$ASANA_USER), a gid, or a name resolved by typeahead.
@@ -636,6 +652,8 @@ def cmd_set(a):
             body["assignee"] = _resolve_user(a.workspace, a.assignee)
     if a.notes is not None:
         body["notes"] = a.notes
+    if getattr(a, "html_notes", None) is not None:
+        body["html_notes"] = _html_notes(a.html_notes)
     if a.due is not None:
         body["due_on"] = None if a.due == "" else _parse_date(a.due)
     cf = _custom_fields(a.field)
@@ -646,7 +664,7 @@ def cmd_set(a):
         body["custom_fields"] = cf
     if not body:
         sys.exit("error: nothing to set — pass at least one of "
-                 "--name/--assignee/--notes/--due/--field/--goal.")
+                 "--name/--assignee/--notes/--html-notes/--due/--field/--goal.")
     if a.dry_run:
         if a.json:
             print(json.dumps({"data": body}))
@@ -754,6 +772,17 @@ def cmd_digest(a):
         print(f"{ts}  {who}  {t.get('name', '')}  {_story_line(s)}  {t['gid']}")
 
 
+def _add_notes_args(parser, notes_help):
+    # --notes (plain text) and --html-notes (Asana rich-text HTML) are two ways
+    # to write the same description field, so they're mutually exclusive.
+    grp = parser.add_mutually_exclusive_group()
+    grp.add_argument("--notes", help=notes_help)
+    grp.add_argument("--html-notes", dest="html_notes", metavar="HTML",
+                     help="description as Asana rich-text HTML wrapped in a "
+                          "single <body> tag; mutually exclusive with --notes")
+    return grp
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="aslan",
@@ -799,7 +828,7 @@ def build_parser():
         "create",
         help="create a task (top-level, or a subtask with --parent)")
     cr.add_argument("name")
-    cr.add_argument("--notes", help="task description/notes")
+    _add_notes_args(cr, "task description/notes")
     cr.add_argument("--assignee",
                     help="assignee gid, 'me', or a user name to resolve "
                          "(default: unassigned)")
@@ -824,7 +853,7 @@ def build_parser():
     st = sub.add_parser("subtask", help="create a subtask under a parent task")
     st.add_argument("parent", help="parent task gid")
     st.add_argument("name")
-    st.add_argument("--notes", help="task description/notes")
+    _add_notes_args(st, "task description/notes")
     st.add_argument("--assignee",
                     help="assignee gid, 'me', or a user name to resolve "
                          "(default: unassigned)")
@@ -898,7 +927,7 @@ def build_parser():
     se.add_argument("--name", help="rename the task (cannot be empty)")
     se.add_argument("--assignee",
                     help="assignee gid, 'me', or name; \"\" unassigns")
-    se.add_argument("--notes", help="replace the description; \"\" empties it")
+    _add_notes_args(se, "replace the description; \"\" empties it")
     se.add_argument("--due", metavar="YYYY-MM-DD", help="due date; \"\" clears it")
     se.add_argument("--field", action="append", metavar="GID:VALUE",
                     help="set a custom field, <field_gid>:<value> (repeatable)")
