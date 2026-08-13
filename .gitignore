@@ -4,4 +4,4 @@ __pycache__/
 .env
 *.env
 worktrees/
-.skein/shards.db
+.skein/
