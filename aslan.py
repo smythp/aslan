@@ -225,7 +225,9 @@ def cmd_task(a):
     # dropping the markup. The human view stays plain; --json carries both.
     fields = ("name,completed,due_on,notes,html_notes,assignee.name,"
               "followers.name,"
-              "custom_fields.name,custom_fields.display_value,permalink_url")
+              "custom_fields.name,custom_fields.display_value,permalink_url,"
+              "projects.name,memberships.project.name,"
+              "memberships.section.name,tags.name")
     d = call("GET", f"/tasks/{a.gid}", {"opt_fields": fields})["data"]
     if a.json:
         print(json.dumps(d, indent=2))
@@ -245,6 +247,19 @@ def cmd_task(a):
         print("collaborators:")
         for f in d["followers"]:
             print(f"  {f.get('name','')}  {f['gid']}")
+    if d.get("memberships"):
+        print("projects:")
+        for membership in d["memberships"]:
+            project = membership["project"]
+            section = membership.get("section")
+            section_text = (f"{section.get('name','')}  {section['gid']}"
+                            if section else "-")
+            print(f"  {project.get('name','')}  {project['gid']}  "
+                  f"section {section_text}")
+    if d.get("tags"):
+        print("tags:")
+        for tag in d["tags"]:
+            print(f"  {tag.get('name','')}  {tag['gid']}")
     if d.get("notes"):
         print("notes:")
         print("  " + d["notes"].replace("\n", "\n  "))
@@ -712,6 +727,45 @@ def _resolve_project(workspace, s):
     return _pick_one(_typeahead(workspace, "project", s), s, "project")
 
 
+def _tag_exact_matches(tags, name):
+    wanted = name.strip().lower()
+    return [tag for tag in (tags or [])
+            if (tag.get("name") or "").strip().lower() == wanted]
+
+
+def _resolved_tag(tag, query):
+    return {**tag, "gid": _resolved_gid(tag.get("gid"), "tag", query)}
+
+
+def _resolve_tag(workspace, raw, create=False):
+    """Resolve a tag to its compact record; return None only for create misses."""
+    name = (raw or "").strip()
+    if not name:
+        sys.exit("error: expected a tag gid or name (got an empty value).")
+    if _looks_like_gid(name):
+        # No tag read is needed for a caller-supplied gid. Until task preflight
+        # supplies a name, the gid is also the only honest display label.
+        return {"gid": name, "name": name}
+    if not workspace:
+        sys.exit("error: resolving a tag by name needs a workspace — "
+                 "set $ASANA_WORKSPACE, or pass a tag gid.")
+    matches = _typeahead(workspace, "tag", name)
+    if matches:
+        gid = _pick_one(matches, name, "tag")
+        return _resolved_tag(next(t for t in matches
+                                  if (t.get("gid") or "").strip() == gid), name)
+    if not create:
+        _pick_one([], name, "tag")
+    tags = _paged("/tags", {"workspace": workspace,
+                            "opt_fields": "name"}) or []
+    exact = _tag_exact_matches(tags, name)
+    if len(exact) > 1:
+        _pick_one(exact, name, "tag")
+    if exact:
+        return _resolved_tag(exact[0], name)
+    return None
+
+
 def cmd_search(a):
     require_workspace(a)
     data = _typeahead(a.workspace, "task", a.query)
@@ -826,6 +880,26 @@ def cmd_projects(a):
         return
     for p in data:
         print(f"{p.get('name','')}  {p['gid']}")
+
+
+def cmd_tags(a):
+    if a.gid:
+        data = _paged(f"/tasks/{a.gid}/tags", {"opt_fields": "name"}) or []
+    else:
+        require_workspace(a)
+        if a.query:
+            data = _typeahead(a.workspace, "tag", a.query)
+        else:
+            data = _paged("/tags", {"workspace": a.workspace,
+                                    "opt_fields": "name"}) or []
+    if a.json:
+        print(json.dumps(data, indent=2))
+        return
+    if not data:
+        print("(no tags)")
+        return
+    for tag in data:
+        print(f"{tag.get('name','')}  {tag['gid']}")
 
 
 def cmd_users(a):
@@ -998,6 +1072,95 @@ def cmd_add_project(a):
 
 def cmd_remove_project(a):
     _project_membership(a, "removed", "removeProject", "removed from")
+
+
+def _tag_dry_run(a, path, tag):
+    body = {"tag": tag["gid"]}
+    if a.json:
+        print(json.dumps({"dry_run": True, "method": "POST",
+                          "path": path, "body": body}))
+    else:
+        print(f"# dry-run: POST {path}  tag={tag['gid']}")
+
+
+def _tag_create_dry_run(a, name):
+    create_body = {"name": name, "workspace": a.workspace}
+    add_path = f"/tasks/{a.gid}/addTag"
+    placeholder = "<gid returned by operation 1>"
+    if a.json:
+        print(json.dumps({
+            "dry_run": True,
+            "operations": [
+                {"method": "POST", "path": "/tags",
+                 "params": {"opt_fields": "name"}, "body": create_body},
+                {"method": "POST", "path": add_path,
+                 "body": {"tag": placeholder}, "depends_on": 1},
+            ],
+        }))
+    else:
+        print("# dry-run: operation 1: POST /tags  opt_fields=name")
+        print(json.dumps({"data": create_body}, indent=2))
+        print(f"# dry-run: operation 2 (depends on operation 1): POST {add_path}  "
+              f"tag={placeholder}")
+
+
+def _tag_membership(a, desired):
+    task_gid = _clean_gid(a.gid, "tag")
+    raw_name = (a.tag or "").strip()
+    tag = _resolve_tag(a.workspace, a.tag, create=desired and a.create)
+    path_op = "addTag" if desired else "removeTag"
+    path = f"/tasks/{task_gid}/{path_op}"
+    if a.dry_run:
+        if tag is None:
+            _tag_create_dry_run(a, raw_name)
+        else:
+            _tag_dry_run(a, path, tag)
+        return
+
+    task = call("GET", f"/tasks/{task_gid}",
+                {"opt_fields": "name,tags.name"})["data"]
+    created = False
+    if tag is None:
+        created_data = call("POST", "/tags", params={"opt_fields": "name"},
+                            body={"name": raw_name,
+                                  "workspace": a.workspace})["data"]
+        tag = {"gid": _resolved_gid(created_data.get("gid"), "tag", raw_name),
+               "name": raw_name}
+        created = True
+
+    before = False
+    for current in task.get("tags") or []:
+        if (current.get("gid") or "").strip() == tag["gid"]:
+            before = True
+            tag = _resolved_tag(current, tag["name"])
+            break
+    changed = before != desired
+    if changed:
+        call("POST", path, body={"tag": tag["gid"]})
+    envelope = {"gid": task_gid, "name": task.get("name", ""),
+                "tag": {"gid": tag["gid"], "name": tag.get("name", "")},
+                "before": before, "after": desired, "changed": changed,
+                "created_tag": created}
+    if a.json:
+        print(json.dumps(envelope))
+        return
+    if created:
+        print(f"created tag  {tag.get('name','')}  {tag['gid']}")
+    before_mark = "x" if before else " "
+    after_mark = "x" if desired else " "
+    label = f"{tag.get('name','')}  {tag['gid']}  on "
+    label += f"{task.get('name','')}  {task_gid}"
+    print(f"before: [{before_mark}] {label}")
+    suffix = "  (unchanged)" if not changed else ""
+    print(f"after:  [{after_mark}] {label}{suffix}")
+
+
+def cmd_tag(a):
+    _tag_membership(a, True)
+
+
+def cmd_untag(a):
+    _tag_membership(a, False)
 
 
 def _collaborators(a):
@@ -1233,6 +1396,16 @@ def build_parser():
     pj.add_argument("--json", action="store_true")
     pj.set_defaults(fn=cmd_projects)
 
+    tg = sub.add_parser("tags", help="list/resolve tags (name -> gid)")
+    tg_scope = tg.add_mutually_exclusive_group()
+    tg_scope.add_argument(
+        "query", nargs="?",
+        help="filter by name via typeahead (top 20); omit to list all")
+    tg_scope.add_argument("--task", dest="gid", type=_ident, metavar="GID",
+                          help="list tags on this task (no workspace needed)")
+    tg.add_argument("--json", action="store_true")
+    tg.set_defaults(fn=cmd_tags)
+
     us = sub.add_parser("users", help="list/resolve workspace users (name -> gid)")
     us.add_argument("query", nargs="?",
                     help="filter by name via typeahead (top 20); omit to list all")
@@ -1306,6 +1479,26 @@ def build_parser():
                     help="show the call, send nothing")
     rp.add_argument("--json", action="store_true")
     rp.set_defaults(fn=cmd_remove_project)
+
+    at = sub.add_parser("tag", help="add one tag to a task")
+    at.add_argument("gid", type=_ident, help="task gid")
+    at.add_argument("tag", type=_ident, metavar="GID|NAME",
+                    help="tag gid or name")
+    at.add_argument("--create", action="store_true",
+                    help="create the workspace tag if its name is missing")
+    at.add_argument("--dry-run", action="store_true",
+                    help="show the call(s), send nothing")
+    at.add_argument("--json", action="store_true")
+    at.set_defaults(fn=cmd_tag)
+
+    rt = sub.add_parser("untag", help="remove one tag from a task")
+    rt.add_argument("gid", type=_ident, help="task gid")
+    rt.add_argument("tag", type=_ident, metavar="GID|NAME",
+                    help="tag gid or name")
+    rt.add_argument("--dry-run", action="store_true",
+                    help="show the call, send nothing")
+    rt.add_argument("--json", action="store_true")
+    rt.set_defaults(fn=cmd_untag)
 
     ac = sub.add_parser(
         "add-collaborator",

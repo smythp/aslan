@@ -49,8 +49,9 @@ aslan whoami
 
 ## Configure
 
-Set your workspace once in your shell (required for `my-tasks`, `search`, and
-`digest`). It's a global flag too — `--workspace <gid>` before the subcommand:
+Set your workspace once in your shell (required for `my-tasks`, `search`,
+`digest`, workspace-wide `tags`, and resolving a tag name). It's a global flag
+too — `--workspace <gid>` before the subcommand:
 
 ```sh
 export ASANA_WORKSPACE=<your-workspace-gid>
@@ -60,7 +61,7 @@ export ASANA_WORKSPACE=<your-workspace-gid>
 |--------------------|---------|----------------------------------------------------------------|
 | `ASANA_PAT`        | (unset) | token; populate securely at runtime (see Auth)                 |
 | `ASANA_PAT_CMD`    | (unset) | command that prints the token to stdout, used if `ASANA_PAT` is unset |
-| `ASANA_WORKSPACE`  | (unset) | workspace gid; required for `my-tasks` / `search` / `digest`   |
+| `ASANA_WORKSPACE`  | (unset) | workspace gid; required for `my-tasks` / `search` / `digest` / workspace tags |
 | `ASANA_USER`       | `me`    | task owner for `my-tasks` / `digest`                           |
 | `ASANA_GOAL_FIELD` | (unset) | custom-field name surfaced inline by `my-tasks` / `task`; off if unset |
 
@@ -86,6 +87,9 @@ aslan set <gid> --goal "Campaigns"                   # set the goal field on a t
 aslan delete <gid> --yes          # delete a task (--yes required; --dry-run to preview)
 aslan add-project <gid> <proj>    # add a task to a project
 aslan remove-project <gid> <proj> # remove a task from a project
+aslan tag <gid> <tag>              # add an existing tag by gid or name
+aslan tag <gid> "new tag" --create # create a missing workspace tag, then add it
+aslan untag <gid> <tag>            # remove a tag by gid or name
 aslan add-collaborator <gid> me "Dana Scully"      # add collaborators (followers)
 aslan remove-collaborator <gid> <user> [<user>...] # remove collaborators
 aslan done <gid>                  # mark completed (echoes before/after)
@@ -97,6 +101,8 @@ aslan search "query"              # typeahead task search
 
 # Resolve names to gids (creates need gids for --project/--assignee/--field):
 aslan projects                    # list projects (name -> gid); "query" to filter
+aslan tags                        # list workspace tags; "query" uses typeahead
+aslan tags --task <gid>           # list one task's tags (no workspace needed)
 aslan users "patrick"             # find users (name -> gid, email)
 aslan fields                      # workspace custom fields + enum options (+ gids)
 aslan fields <project-gid>        # custom fields attached to a project
@@ -108,12 +114,15 @@ aslan digest --all                # include completed tasks too
 ```
 
 These write commands (`create`, `subtask`, `set`, `delete`, `add-project`,
-`remove-project`, `add-collaborator`, `remove-collaborator`) take `--dry-run`
-to print exactly what it would send without touching Asana. `--dry-run` is fully
-offline (no network) except when it has to resolve a name to a gid — `--goal`
-reads the field definitions, and a user name given to `--assignee` or
-`add-collaborator`/`remove-collaborator` costs one typeahead read. Those are
-reads; a dry-run never writes.
+`remove-project`, `tag`, `untag`, `add-collaborator`, `remove-collaborator`)
+take `--dry-run` to print what they would send without touching Asana.
+`--dry-run` is fully offline (no network) except when it has to resolve a name
+to a gid — `--goal` reads the field definitions, and a user or tag name costs
+resolution reads. Those are reads; a dry-run never writes. Normally the preview
+is the exact final request. The exception is `tag NAME --create --dry-run` when
+the name is missing: Asana has not allocated a gid yet, so the preview shows the
+exact tag-creation request followed by a dependent `addTag` request whose tag is
+`<gid returned by operation 1>`.
 
 ## Tests
 
@@ -201,8 +210,29 @@ python3 -m unittest discover -s tests
   request, so `--dry-run` shows the exact gids that would be sent. A blank user
   is refused locally rather than sent as an empty lookup. `task <gid>` lists a
   task's collaborators, so the round trip is `add-collaborator` then `task`.
-- `projects`, `users`, and `fields` exist so an agent can resolve human names to
-  the gids that `create`/`set` need for `--project`, `--assignee`, and `--field`.
+- Tags are workspace-wide shared metadata. `tags` lists them, accepts a name
+  query through Asana typeahead, or lists a task's tags with `--task`. `tag` and
+  `untag` accept a numeric gid without lookup; names resolve case-insensitively,
+  with an exact match preferred over a lone fuzzy result. Multiple candidates
+  are an error with their names and gids. Names that differ only by case are
+  deliberately ambiguous, so pass a gid to choose between them.
+- Creating a tag is explicit: `tag TASK NAME --create`. Automatic creation would
+  be surprising because the new label is visible across the workspace. On a
+  typeahead miss, aslan exhaustively lists workspace tags before creating, so a
+  non-exhaustive typeahead result does not cause a duplicate. Asana offers no
+  atomic resolve-or-create operation, so two concurrent creators can still race
+  and produce duplicate tags. aslan checks task access before it creates shared
+  metadata, then attaches the returned gid with `addTag`.
+- `task` keeps its original seven summary lines, then shows collaborators,
+  direct project memberships paired with their sections, tags, and finally
+  notes. Its JSON form passes through the raw `projects`, `memberships`, and
+  `tags` arrays. The expanded task read needs `tasks:read`; tag reads need
+  `tags:read`; complete project/section topology also needs `projects:read` and
+  `project_sections:read`. Tag creation needs `tags:write`, while `tag`/`untag`
+  task mutations need `tasks:write`. aslan does not infer membership from a
+  permalink or fall back to incomplete topology when those scopes are absent.
+- `projects`, `tags`, `users`, and `fields` exist so an agent can resolve human
+  names to the gids that writes need for projects, tags, assignees, and fields.
 - `my-tasks` surfaces the custom field named by `ASANA_GOAL_FIELD` inline when
   the task has one.
 - `digest` aggregates the activity feed of each task assigned to you into one
