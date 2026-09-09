@@ -27,7 +27,8 @@ def make_args(**over):
     base = dict(name=None, notes=None, html_notes=None, assignee=None, due=None,
                 field=None, goal=None, parent=None, project=None, user=None,
                 workspace="WS", gid="TASK", dry_run=False, json=False,
-                yes=False, query=None, all=False)
+                yes=False, query=None, tag=None, create=False,
+                all=False)
     base.update(over)
     return types.SimpleNamespace(**base)
 
@@ -469,6 +470,74 @@ class ResolveNames(unittest.TestCase):
         with self.assertRaises(SystemExit):
             aslan._resolve_project("", "Website")
 
+    def test_resolve_tag_gid_passes_without_typeahead(self):
+        with mock.patch.object(aslan, "_typeahead",
+                               side_effect=AssertionError("lookup")):
+            self.assertEqual(aslan._resolve_tag("WS", " 123 "),
+                             {"gid": "123", "name": "123"})
+
+    def test_resolve_tag_exact_wins_and_lone_fuzzy_resolves(self):
+        candidates = [{"gid": "1", "name": "Icebox"},
+                      {"gid": "2", "name": "Icebox later"}]
+        with mock.patch.object(aslan, "_typeahead", return_value=candidates):
+            self.assertEqual(aslan._resolve_tag("WS", "icebox")["gid"], "1")
+        with mock.patch.object(aslan, "_typeahead",
+                               return_value=[{"gid": "2", "name": "Icebox"}]):
+            self.assertEqual(aslan._resolve_tag("WS", "ice")["gid"], "2")
+
+    def test_resolve_tag_miss_and_ambiguity_error(self):
+        with mock.patch.object(aslan, "_typeahead", return_value=[]):
+            with self.assertRaises(SystemExit):
+                aslan._resolve_tag("WS", "missing")
+        fuzzy = [{"gid": "1", "name": "Icebox one"},
+                 {"gid": "2", "name": "Icebox two"}]
+        with mock.patch.object(aslan, "_typeahead", return_value=fuzzy):
+            with self.assertRaises(SystemExit):
+                aslan._resolve_tag("WS", "Icebox")
+
+    def test_resolve_tag_case_only_duplicates_are_ambiguous(self):
+        matches = [{"gid": "1", "name": "Icebox"},
+                   {"gid": "2", "name": "icebox"}]
+        with mock.patch.object(aslan, "_typeahead", return_value=matches):
+            with self.assertRaises(SystemExit) as cm:
+                aslan._resolve_tag("WS", "Icebox")
+        self.assertIn("Pass a gid", str(cm.exception))
+
+    def test_resolve_tag_name_needs_workspace_and_blank_fails(self):
+        with self.assertRaises(SystemExit):
+            aslan._resolve_tag(None, "Icebox")
+        with self.assertRaises(SystemExit):
+            aslan._resolve_tag("WS", "   ")
+
+    def test_resolve_tag_create_miss_scans_exhaustively(self):
+        with mock.patch.multiple(aslan, _typeahead=lambda *a, **k: [],
+                                 _paged=lambda *a, **k: []):
+            self.assertIsNone(aslan._resolve_tag("WS", "Icebox", create=True))
+
+    def test_resolve_tag_create_reuses_exhaustive_exact(self):
+        with mock.patch.multiple(
+                aslan, _typeahead=lambda *a, **k: [],
+                _paged=lambda *a, **k: [{"gid": " T9 ", "name": "icebox"}]):
+            self.assertEqual(aslan._resolve_tag("WS", "Icebox", create=True),
+                             {"gid": "T9", "name": "icebox"})
+
+    def test_resolve_tag_create_rejects_duplicate_exhaustive_exact(self):
+        tags = [{"gid": "1", "name": "Icebox"},
+                {"gid": "2", "name": "icebox"}]
+        with mock.patch.multiple(aslan, _typeahead=lambda *a, **k: [],
+                                 _paged=lambda *a, **k: tags):
+            with self.assertRaises(SystemExit):
+                aslan._resolve_tag("WS", "Icebox", create=True)
+
+    def test_resolve_tag_rejects_blank_and_normalizes_padded_asana_gid(self):
+        with mock.patch.object(aslan, "_typeahead",
+                               return_value=[{"gid": " ", "name": "Icebox"}]):
+            with self.assertRaises(SystemExit):
+                aslan._resolve_tag("WS", "Icebox")
+        with mock.patch.object(aslan, "_typeahead",
+                               return_value=[{"gid": " T9 ", "name": "Icebox"}]):
+            self.assertEqual(aslan._resolve_tag("WS", "Icebox")["gid"], "T9")
+
 
 class ErrorHint(unittest.TestCase):
     def test_hint_on_custom_field_not_attached(self):
@@ -884,6 +953,153 @@ class Requests(unittest.TestCase):
                          {"gid": "G", "removed_collaborators": ["222"],
                           "name": "Ship it"})
 
+    def _tag_calls(self, fn, tag="123", task_tags=None, **kwargs):
+        self.calls.clear()
+
+        def fake(method, path, params=None, body=None, soft=False):
+            self.calls.append((method, path, params, body))
+            if method == "GET" and path == "/tasks/G":
+                return {"data": {"gid": "G", "name": "Ship it",
+                                 "tags": task_tags or []}}
+            return {"data": {}}
+
+        with mock.patch.object(aslan, "call", fake):
+            return run(fn, make_args(gid="G", tag=tag, **kwargs))
+
+    def test_tag_absent_to_present_endpoint_body_order_and_output(self):
+        out = self._tag_calls(aslan.cmd_tag)
+        self.assertEqual(self.calls, [
+            ("GET", "/tasks/G", {"opt_fields": "name,tags.name"}, None),
+            ("POST", "/tasks/G/addTag", None, {"tag": "123"})])
+        self.assertEqual(out.splitlines(), [
+            "before: [ ] 123  123  on Ship it  G",
+            "after:  [x] 123  123  on Ship it  G"])
+
+    def test_untag_present_to_absent_endpoint_body_order_and_output(self):
+        out = self._tag_calls(
+            aslan.cmd_untag, task_tags=[{"gid": "123", "name": "icebox"}])
+        self.assertEqual(self.calls[-1],
+                         ("POST", "/tasks/G/removeTag", None, {"tag": "123"}))
+        self.assertEqual(out.splitlines(), [
+            "before: [x] icebox  123  on Ship it  G",
+            "after:  [ ] icebox  123  on Ship it  G"])
+
+    def test_tag_and_untag_noops_do_not_mutate(self):
+        out = self._tag_calls(
+            aslan.cmd_tag, task_tags=[{"gid": "123", "name": "icebox"}])
+        self.assertEqual([c[0] for c in self.calls], ["GET"])
+        self.assertTrue(out.rstrip().endswith("(unchanged)"))
+        out = self._tag_calls(aslan.cmd_untag, task_tags=[])
+        self.assertEqual([c[0] for c in self.calls], ["GET"])
+        self.assertIn("before: [ ]", out)
+        self.assertIn("after:  [ ]", out)
+        self.assertTrue(out.rstrip().endswith("(unchanged)"))
+
+    def test_tag_json_envelopes_changed_and_unchanged(self):
+        out = self._tag_calls(aslan.cmd_tag, json=True)
+        self.assertEqual(json.loads(out), {
+            "gid": "G", "name": "Ship it",
+            "tag": {"gid": "123", "name": "123"},
+            "before": False, "after": True, "changed": True,
+            "created_tag": False})
+        out = self._tag_calls(aslan.cmd_untag, json=True)
+        self.assertFalse(json.loads(out)["changed"])
+
+    def test_tag_name_resolution_succeeds_and_gid_skips_typeahead(self):
+        with mock.patch.object(
+                aslan, "_typeahead",
+                return_value=[{"gid": "T9", "name": "Icebox"}]):
+            self._tag_calls(aslan.cmd_tag, tag="icebox")
+        self.assertEqual(self.calls[-1][3], {"tag": "T9"})
+        with mock.patch.object(aslan, "_typeahead",
+                               side_effect=AssertionError("lookup")):
+            self._tag_calls(aslan.cmd_tag, tag="123")
+
+    def test_tag_create_happens_after_preflight_then_adds_returned_gid(self):
+        self.calls.clear()
+
+        def fake(method, path, params=None, body=None, soft=False):
+            self.calls.append((method, path, params, body))
+            if path == "/tasks/G":
+                return {"data": {"gid": "G", "name": "Ship it", "tags": []}}
+            if path == "/tags":
+                return {"data": {"gid": " NEW ", "name": "Icebox"}}
+            return {"data": {}}
+
+        with mock.patch.multiple(aslan, call=fake,
+                                 _typeahead=lambda *a, **k: [],
+                                 _paged=lambda *a, **k: []):
+            out = run(aslan.cmd_tag,
+                      make_args(gid="G", tag=" Icebox ", create=True))
+        self.assertEqual(self.calls, [
+            ("GET", "/tasks/G", {"opt_fields": "name,tags.name"}, None),
+            ("POST", "/tags", {"opt_fields": "name"},
+             {"name": "Icebox", "workspace": "WS"}),
+            ("POST", "/tasks/G/addTag", None, {"tag": "NEW"})])
+        self.assertEqual(out.splitlines()[0], "created tag  Icebox  NEW")
+
+    def test_tag_create_json_reports_created_tag(self):
+        def fake(method, path, params=None, body=None, soft=False):
+            if path == "/tasks/G":
+                return {"data": {"name": "Ship it", "tags": []}}
+            if path == "/tags":
+                return {"data": {"gid": "NEW", "name": "Icebox"}}
+            return {"data": {}}
+
+        with mock.patch.multiple(aslan, call=fake,
+                                 _typeahead=lambda *a, **k: [],
+                                 _paged=lambda *a, **k: []):
+            payload = json.loads(run(
+                aslan.cmd_tag,
+                make_args(gid="G", tag="Icebox", create=True, json=True)))
+        self.assertEqual(payload, {
+            "gid": "G", "name": "Ship it",
+            "tag": {"gid": "NEW", "name": "Icebox"},
+            "before": False, "after": True, "changed": True,
+            "created_tag": True})
+
+    def test_tag_create_rejects_blank_returned_gid_before_add(self):
+        def fake(method, path, params=None, body=None, soft=False):
+            self.calls.append((method, path, params, body))
+            if path == "/tasks/G":
+                return {"data": {"name": "Ship it", "tags": []}}
+            return {"data": {"gid": " ", "name": "Icebox"}}
+
+        with mock.patch.multiple(aslan, call=fake,
+                                 _typeahead=lambda *a, **k: [],
+                                 _paged=lambda *a, **k: []):
+            with self.assertRaises(SystemExit):
+                aslan.cmd_tag(make_args(gid="G", tag="Icebox", create=True))
+        self.assertNotIn("/tasks/G/addTag", [c[1] for c in self.calls])
+
+    def test_tag_preflight_failure_cannot_create(self):
+        def fail_preflight(*args, **kwargs):
+            raise SystemExit("no access")
+
+        with mock.patch.multiple(aslan, call=fail_preflight,
+                                 _typeahead=lambda *a, **k: [],
+                                 _paged=lambda *a, **k: []):
+            with self.assertRaises(SystemExit):
+                aslan.cmd_tag(make_args(gid="G", tag="Icebox", create=True))
+
+    def test_tag_create_reuses_exhaustive_hit_without_creating(self):
+        with mock.patch.multiple(
+                aslan, _typeahead=lambda *a, **k: [],
+                _paged=lambda *a, **k: [{"gid": "T9", "name": "icebox"}]):
+            self._tag_calls(aslan.cmd_tag, tag="Icebox", create=True)
+        self.assertEqual([c[1] for c in self.calls],
+                         ["/tasks/G", "/tasks/G/addTag"])
+        self.assertEqual(self.calls[-1][3], {"tag": "T9"})
+
+    def test_tag_create_exhaustive_ambiguity_fails_before_task_or_write(self):
+        tags = [{"gid": "1", "name": "Icebox"},
+                {"gid": "2", "name": "icebox"}]
+        with mock.patch.multiple(aslan, _typeahead=lambda *a, **k: [],
+                                 _paged=lambda *a, **k: tags):
+            with self.assertRaises(SystemExit):
+                aslan.cmd_tag(make_args(gid="G", tag="Icebox", create=True))
+        self.assertEqual(self.calls, [])
+
 
 class DryRunOffline(unittest.TestCase):
     """Dry-run never WRITES. It stays offline too, except where it must resolve
@@ -992,6 +1208,46 @@ class DryRunOffline(unittest.TestCase):
                                 dry_run=True, json=True))
         self.assertEqual(json.loads(out)["data"]["assignee"], "U9")
 
+    def test_tag_gid_dry_runs_are_offline_and_json_parses(self):
+        for fn, op in ((aslan.cmd_tag, "addTag"),
+                       (aslan.cmd_untag, "removeTag")):
+            with mock.patch.object(aslan, "call", self._boom):
+                out = run(fn, make_args(gid="G", tag="123", dry_run=True))
+            self.assertEqual(out.strip(),
+                             f"# dry-run: POST /tasks/G/{op}  tag=123")
+            with mock.patch.object(aslan, "call", self._boom):
+                payload = json.loads(run(
+                    fn, make_args(gid="G", tag="123", dry_run=True, json=True)))
+            self.assertEqual(payload["body"], {"tag": "123"})
+
+    def test_tag_name_dry_run_only_resolves(self):
+        with mock.patch.multiple(
+                aslan, call=self._boom,
+                _typeahead=lambda *a, **k: [{"gid": "T9", "name": "Icebox"}]):
+            out = run(aslan.cmd_tag,
+                      make_args(gid="G", tag="Icebox", dry_run=True))
+        self.assertIn("tag=T9", out)
+
+    def test_tag_create_dry_run_emits_dependent_operations_without_posting(self):
+        with mock.patch.multiple(aslan, call=self._boom,
+                                 _typeahead=lambda *a, **k: [],
+                                 _paged=lambda *a, **k: []):
+            out = run(aslan.cmd_tag,
+                      make_args(gid="G", tag=" Icebox ", create=True,
+                                dry_run=True))
+        self.assertIn("operation 1: POST /tags", out)
+        self.assertIn('"name": "Icebox"', out)
+        self.assertIn("<gid returned by operation 1>", out)
+        with mock.patch.multiple(aslan, call=self._boom,
+                                 _typeahead=lambda *a, **k: [],
+                                 _paged=lambda *a, **k: []):
+            payload = json.loads(run(
+                aslan.cmd_tag,
+                make_args(gid="G", tag="Icebox", create=True,
+                          dry_run=True, json=True)))
+        self.assertEqual(len(payload["operations"]), 2)
+        self.assertEqual(payload["operations"][1]["depends_on"], 1)
+
 
 class ReadCommands(unittest.TestCase):
     """Behavioral coverage for the resolver/read commands (list mode)."""
@@ -1009,6 +1265,50 @@ class ReadCommands(unittest.TestCase):
     def test_projects_empty_sentinel(self):
         out = self._run(aslan.cmd_projects, make_args(query=None), [])
         self.assertIn("(no projects)", out)
+
+    def test_tags_workspace_list_is_paginated_with_expected_params(self):
+        seen = []
+        with mock.patch.object(
+                aslan, "_paged",
+                lambda path, params: seen.append((path, params)) or
+                [{"gid": "T", "name": "icebox"}]):
+            out = run(aslan.cmd_tags, make_args(gid=None, query=None))
+        self.assertEqual(seen, [("/tags", {"workspace": "WS",
+                                           "opt_fields": "name"})])
+        self.assertEqual(out.strip(), "icebox  T")
+
+    def test_tags_workspace_modes_require_workspace(self):
+        for query in (None, "ice"):
+            with self.assertRaises(SystemExit):
+                aslan.cmd_tags(make_args(workspace=None, gid=None, query=query))
+
+    def test_tags_query_uses_tag_typeahead(self):
+        seen = []
+        with mock.patch.object(
+                aslan, "_typeahead",
+                lambda ws, kind, query: seen.append((ws, kind, query)) or []):
+            out = run(aslan.cmd_tags, make_args(gid=None, query="ice"))
+        self.assertEqual(seen, [("WS", "tag", "ice")])
+        self.assertEqual(out.strip(), "(no tags)")
+
+    def test_tags_task_needs_no_workspace_and_pages_task_endpoint(self):
+        seen = []
+        with mock.patch.object(
+                aslan, "_paged",
+                lambda path, params: seen.append((path, params)) or []):
+            out = run(aslan.cmd_tags,
+                      make_args(workspace=None, query=None, gid="TASK"))
+        self.assertEqual(seen, [("/tasks/TASK/tags", {"opt_fields": "name"})])
+        self.assertEqual(out.strip(), "(no tags)")
+
+    def test_tags_json_is_raw_array_in_every_mode(self):
+        tags = [{"gid": "T", "name": "icebox"}]
+        for args in (make_args(gid=None, query=None, json=True),
+                     make_args(gid=None, query="ice", json=True),
+                     make_args(workspace=None, query=None, gid="G", json=True)):
+            with mock.patch.multiple(aslan, _paged=lambda *a, **k: tags,
+                                     _typeahead=lambda *a, **k: tags):
+                self.assertEqual(json.loads(run(aslan.cmd_tags, args)), tags)
 
     def test_users_email_optional(self):
         out = self._run(aslan.cmd_users, make_args(query=None),
@@ -1038,6 +1338,13 @@ class ReadCommands(unittest.TestCase):
         _out, params = self._task_out({"gid": "G"})
         self.assertIn("followers.name", params["opt_fields"])
 
+    def test_task_requests_project_membership_and_tag_fields(self):
+        _out, params = self._task_out({"gid": "G"})
+        fields = params["opt_fields"]
+        for selector in ("projects.name", "memberships.project.name",
+                         "memberships.section.name", "tags.name"):
+            self.assertIn(selector, fields)
+
     def test_task_lists_collaborators_one_per_line(self):
         out, _ = self._task_out({"gid": "G", "name": "Ship it", "followers": [
             {"gid": "U1", "name": "Dana Scully"},
@@ -1061,10 +1368,58 @@ class ReadCommands(unittest.TestCase):
         self.assertEqual(lines[9:], ["notes:", "  body text"])
 
     def test_task_without_followers_prints_no_collaborator_block(self):
-        out, _ = self._task_out({"gid": "G", "name": "Ship it",
-                                 "followers": []})
+        task = {"gid": "G", "name": "Ship it", "followers": [],
+                "projects": [], "memberships": [], "tags": []}
+        out, _ = self._task_out(task)
         self.assertNotIn("collaborators", out)
         self.assertEqual(len(out.splitlines()), 7)
+
+    def test_task_json_keeps_empty_context_arrays(self):
+        task = {"gid": "G", "name": "Ship it", "projects": [],
+                "memberships": [], "tags": []}
+        out, _ = self._task_out(task, make_args(gid="G", json=True))
+        payload = json.loads(out)
+        self.assertEqual(payload["projects"], [])
+        self.assertEqual(payload["memberships"], [])
+        self.assertEqual(payload["tags"], [])
+
+    def test_task_renders_projects_sections_and_tags_in_order(self):
+        task = {
+            "gid": "G", "name": "Ship it", "notes": "last line",
+            "followers": [{"gid": "U1", "name": "Dana"}],
+            "projects": [{"gid": "P1", "name": "Product backlog"},
+                         {"gid": "P2", "name": "Operations"}],
+            "memberships": [
+                {"project": {"gid": "P1", "name": "Product backlog"},
+                 "section": {"gid": "S1", "name": "Icebox"}},
+                {"project": {"gid": "P2", "name": "Operations"},
+                 "section": None}],
+            "tags": [{"gid": "T1", "name": "icebox"},
+                     {"gid": "T2", "name": "blocked"}],
+        }
+        out, _ = self._task_out(task)
+        lines = out.splitlines()
+        self.assertEqual(lines[7:9], ["collaborators:", "  Dana  U1"])
+        self.assertEqual(lines[9:12], [
+            "projects:",
+            "  Product backlog  P1  section Icebox  S1",
+            "  Operations  P2  section -"])
+        self.assertEqual(lines[12:15], [
+            "tags:", "  icebox  T1", "  blocked  T2"])
+        self.assertEqual(lines[15:], ["notes:", "  last line"])
+
+    def test_task_json_passes_context_arrays_through_unchanged(self):
+        task = {
+            "gid": "G",
+            "projects": [{"gid": "P", "name": "Product"}],
+            "memberships": [{"project": {"gid": "P", "name": "Product"},
+                             "section": None}],
+            "tags": [{"gid": "T", "name": "icebox"}],
+        }
+        out, _ = self._task_out(task, make_args(gid="G", json=True))
+        payload = json.loads(out)
+        for key in ("projects", "memberships", "tags"):
+            self.assertEqual(payload[key], task[key])
 
     def test_comments_filters_system_events(self):
         stories = [
@@ -1104,7 +1459,7 @@ class ParserWiring(unittest.TestCase):
     # Identifier-shaped destinations. Anything named like an id must be
     # normalised at the boundary; "workspace" is normalised to None instead of
     # rejected, and the clearing flags are excluded on purpose.
-    ID_DESTS = {"gid", "parent", "project", "user"}
+    ID_DESTS = {"gid", "parent", "project", "user", "tag"}
     NOT_IDS = {"assignee", "notes", "due", "name", "query", "text", "date",
                "field", "goal", "workspace"}
 
@@ -1212,16 +1567,49 @@ class ParserWiring(unittest.TestCase):
             ["create", "N", "--assignee", "me", "--goal", "X"],
             ["subtask", "P", "N"], ["search", "q"],
             ["projects"], ["projects", "q", "--all"], ["users", "q"],
+            ["tags"], ["tags", "q"], ["tags", "--task", "G"],
             ["fields"], ["fields", "PROJ"], ["subtasks", "G"],
             ["comments", "G", "--all"], ["delete", "G", "--yes"],
             ["set", "G", "--name", "x"], ["add-project", "G", "P"],
             ["remove-project", "G", "P"], ["digest", "--days", "2"],
             ["add-collaborator", "G", "U1"],
             ["remove-collaborator", "G", "U1", "U2"],
+            ["tag", "G", "T"], ["tag", "G", "icebox", "--create"],
+            ["untag", "G", "T"],
         ]
         for argv in argvs:
             ns = p.parse_args(argv)
             self.assertTrue(hasattr(ns, "fn"), argv)
+
+    def test_tags_routes_modes_and_rejects_query_with_task(self):
+        p = aslan.build_parser()
+        listed = p.parse_args(["tags"])
+        self.assertEqual((listed.query, listed.gid, listed.json),
+                         (None, None, False))
+        task = p.parse_args(["tags", "--task", " G ", "--json"])
+        self.assertEqual((task.gid, task.json), ("G", True))
+        self.assertIs(task.fn, aslan.cmd_tags)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            p.parse_args(["tags", "ice", "--task", "G"])
+
+    def test_tag_and_untag_routing_flags_and_destinations(self):
+        p = aslan.build_parser()
+        tagged = p.parse_args(["tag", " TASK ", " Icebox "])
+        self.assertEqual((tagged.gid, tagged.tag, tagged.create,
+                          tagged.dry_run, tagged.json),
+                         ("TASK", "Icebox", False, False, False))
+        self.assertIs(tagged.fn, aslan.cmd_tag)
+        enabled = p.parse_args(
+            ["tag", "TASK", "Icebox", "--create", "--dry-run", "--json"])
+        self.assertEqual((enabled.create, enabled.dry_run, enabled.json),
+                         (True, True, True))
+        untagged = p.parse_args(["untag", "TASK", "Icebox"])
+        self.assertEqual((untagged.gid, untagged.tag,
+                          untagged.dry_run, untagged.json),
+                         ("TASK", "Icebox", False, False))
+        self.assertIs(untagged.fn, aslan.cmd_untag)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            p.parse_args(["untag", "TASK", "Icebox", "--create"])
 
     def test_collaborator_takes_many_users_and_routes(self):
         p = aslan.build_parser()
