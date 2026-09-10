@@ -186,11 +186,20 @@ def goal_of(task):
 
 
 def cmd_whoami(a):
-    d = call("GET", "/users/me", {"opt_fields": "name,email"})["data"]
+    d = call("GET", "/users/me",
+             {"opt_fields": "name,email,workspaces.name"})["data"]
     if a.json:
         print(json.dumps(d, indent=2))
         return
     print(f"{d.get('name','?')}  {d['gid']}  {d.get('email','')}")
+    # The workspace gid is the one setup value the Asana UI never shows, and
+    # $ASANA_WORKSPACE needs it. Appended as a block, in the same shape as
+    # `task`'s collaborators/projects/tags, so the first line keeps its shape
+    # for anything already parsing it.
+    if d.get("workspaces"):
+        print("workspaces:")
+        for ws in d["workspaces"]:
+            print(f"  {ws.get('name','')}  {ws['gid']}")
 
 
 def cmd_my_tasks(a):
@@ -1290,16 +1299,17 @@ def build_parser():
                     "Reads print '<name>  <gid>', one per line.")
     p.add_argument("--workspace", default=DEFAULT_WORKSPACE,
                    type=_workspace_arg,
-                   help="workspace gid (env ASANA_WORKSPACE; required for "
-                        "my-tasks/search/digest, and to resolve any name "
-                        "to a gid)")
+                   help="workspace gid (env ASANA_WORKSPACE; `aslan whoami` "
+                        "lists yours; required for my-tasks/search/digest, "
+                        "and to resolve any name to a gid)")
     # Without a metavar argparse inlines all subcommand names into the usage
     # line and repeats them as the positional display — a 200-column wall that
     # grows with every command. The per-command list below is the readable
     # version, one name and summary per line.
     sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    w = sub.add_parser("whoami", help="show the token owner")
+    w = sub.add_parser("whoami",
+                       help="show the token owner and their workspaces")
     w.add_argument("--json", action="store_true")
     w.set_defaults(fn=cmd_whoami)
 

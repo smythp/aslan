@@ -1318,6 +1318,32 @@ class ReadCommands(unittest.TestCase):
         out = self._run(aslan.cmd_projects, make_args(query=None), [])
         self.assertIn("(no projects)", out)
 
+    def test_whoami_lists_workspaces_after_the_owner_line(self):
+        # A new user has to find their workspace gid somewhere, and the Asana
+        # UI never shows it; whoami is where the quick start sends them.
+        seen = []
+
+        def fake_call(method, path, params=None, **kw):
+            seen.append((method, path, params))
+            return {"data": {"gid": "U1", "name": "Dana Scully",
+                             "email": "dana@example.com",
+                             "workspaces": [{"gid": "WS", "name": "Example"}]}}
+        with mock.patch.object(aslan, "call", fake_call):
+            out = run(aslan.cmd_whoami, make_args())
+        self.assertEqual(seen, [("GET", "/users/me",
+                                 {"opt_fields": "name,email,workspaces.name"})])
+        self.assertEqual(out.splitlines(),
+                         ["Dana Scully  U1  dana@example.com",
+                          "workspaces:", "  Example  WS"])
+
+    def test_whoami_without_workspaces_is_just_the_owner_line(self):
+        def fake_call(method, path, params=None, **kw):
+            return {"data": {"gid": "U1", "name": "Dana Scully",
+                             "email": "dana@example.com"}}
+        with mock.patch.object(aslan, "call", fake_call):
+            out = run(aslan.cmd_whoami, make_args())
+        self.assertEqual(out.splitlines(), ["Dana Scully  U1  dana@example.com"])
+
     def test_tags_workspace_list_is_paginated_with_expected_params(self):
         seen = []
         with mock.patch.object(
@@ -1598,6 +1624,12 @@ class ParserWiring(unittest.TestCase):
         # ...and the commands are still discoverable, one per line.
         for name in ("whoami", "add-collaborator", "set", "digest"):
             self.assertIn(name, text)
+        # whoami is where the quick start sends a new user to find their
+        # workspace gid, so --help has to say so too, and --workspace has to
+        # point there.
+        flat = " ".join(text.split())  # argparse wraps help at its own width
+        self.assertIn("show the token owner and their workspaces", flat)
+        self.assertIn("`aslan whoami` lists yours", flat)
     def test_html_notes_is_absent_from_help(self):
         # It still works, but a caller reading --help must see one way to write
         # a description, not two.
