@@ -1,74 +1,151 @@
 # aslan 🦁
 
-Agent-first CLI for Asana. Single-file entry point (`aslan.py`, Python 3
-stdlib only), run as `aslan` once symlinked onto your PATH. Output is plain
-text — one item per line (`<name>  <gid>`), stable and trivial for an agent to
-parse; read commands take `--json` for JSON output.
+Agent-first CLI for Asana. One Python file (`aslan.py`, stdlib only, Python 3.9
+or newer), run as `aslan` once it's on your PATH. Output is plain text, one item
+per line (`<name>  <gid>`), stable and trivial for an agent or a human to read;
+read commands take `--json` for JSON output.
+
+## Quick start
+
+**1. Install.** Clone the repo and symlink the script onto your PATH. On a Mac
+that has never run `git` or `python3`, the first command pops a dialog offering
+to install the command line developer tools; accept it (or run
+`xcode-select --install` first). That also provides the Python aslan needs.
+
+```sh
+git clone https://github.com/smythp/aslan.git
+cd aslan
+mkdir -p ~/.local/bin
+ln -sfn "$(pwd)/aslan.py" ~/.local/bin/aslan
+```
+
+If `aslan --help` says "command not found", `~/.local/bin` isn't on your PATH
+yet. Add this line to `~/.zshrc` (the macOS default shell) or `~/.bashrc`, then
+open a new terminal:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+**2. Get a token.** Create an Asana **Personal Access Token (PAT)** at
+<https://app.asana.com/0/my-apps>: under Personal access tokens, choose Create
+new token. Copy it now; Asana shows it once.
+
+**3. Store the token in your OS keychain** and point aslan at it. Reads don't
+prompt while you're logged in, so agents running in your session can call aslan
+without anyone at the keyboard. (1Password and other managers work too; see
+[Auth](#auth--providing-the-token).)
+
+macOS, using the Keychain through the built-in `security` command:
+
+```sh
+security add-generic-password -a "$USER" -s asana-pat -U -w   # prompts for the token
+export ASANA_PAT_CMD="security find-generic-password -s asana-pat -w"
+```
+
+Linux, using GNOME Keyring or KDE Wallet through `secret-tool` (install it
+first: `sudo apt install libsecret-tools` on Debian/Ubuntu, `sudo dnf install
+libsecret` on Fedora):
+
+```sh
+secret-tool store --label="Asana PAT" service asana-pat        # prompts for the token
+export ASANA_PAT_CMD="secret-tool lookup service asana-pat"
+```
+
+**4. Check it works, and find your workspace gid:**
+
+```sh
+aslan whoami
+# Dana Scully  1200000000000001  dana@example.com
+# workspaces:
+#   Example Inc  1200000000000000
+```
+
+**5. Set the workspace and go:**
+
+```sh
+export ASANA_WORKSPACE=1200000000000000
+aslan my-tasks --open
+```
+
+Put the two `export` lines in your shell rc file so they stick.
 
 ## Auth — providing the token
 
-aslan authenticates with an Asana **Personal Access Token (PAT)**. Create one
-in Asana: **Settings → Apps → Developer console → Personal access tokens →
-Create new token** (direct link: <https://app.asana.com/0/my-apps>).
+aslan authenticates with a PAT and resolves it fresh on every run: `$ASANA_PAT`
+first, then the command in `$ASANA_PAT_CMD`. The token is never written to
+disk by aslan. Don't paste it into a dotfile or `export` it raw; resolve it from
+a secret store instead. Any command that prints the token to stdout will do:
 
-Don't paste the raw token into a dotfile or `export` — resolve it from a
-secret manager at runtime instead. Two supported ways:
+- **OS keychain (recommended).** The macOS `security` and Linux `secret-tool`
+  recipes in the quick start. Reads don't prompt while your login keychain is
+  unlocked, which it is for the whole of a normal logged-in session, so agents
+  running in that session can call aslan without anyone at the keyboard. A cron
+  job or a bare SSH session has no unlocked keychain and will prompt or fail.
+- **1Password CLI.** Install `op` (`brew install 1password-cli` on macOS, or
+  see 1Password's docs), then in the 1Password app turn on **Settings →
+  Developer → Integrate with 1Password CLI**. Save the PAT in an item (say
+  vault `Private`, item `Asana`, field `token`) and point aslan at it:
 
-**Command hook (recommended, manager-agnostic).** Point `$ASANA_PAT_CMD` at
-any command that prints the token to stdout; aslan runs it fresh each call:
+  ```sh
+  export ASANA_PAT_CMD="op read op://Private/Asana/token"
+  ```
 
-```sh
-export ASANA_PAT_CMD="op read op://Private/Asana/token"        # 1Password
-export ASANA_PAT_CMD="pass show asana/pat"                     # pass
-export ASANA_PAT_CMD="vault kv get -field=token secret/asana"  # Vault
-```
+  The first `op read` in each terminal window or tab asks you to approve it in
+  the 1Password app (Touch ID or your password). On macOS and Linux that
+  approval covers every process started from that window, so an agent running
+  aslan from a terminal you're sitting at works after one approval. It expires
+  after 10 minutes of inactivity, after 12 hours regardless, and whenever the
+  1Password app locks. A headless process with nobody there to approve stalls,
+  so prefer the keychain route for agents.
+- **Other managers.** `pass show asana/pat`,
+  `vault kv get -field=token secret/asana`, and so on.
+- **Injected env var.** Let your manager populate `$ASANA_PAT` at exec time,
+  e.g. with 1Password keep a *reference* (not the secret) in an env file and
+  run under `op run`:
 
-**Injected env var.** Let your manager populate `$ASANA_PAT` at exec time —
-e.g. with 1Password, keep a *reference* (not the secret) in an env file and
-run under `op run`:
+  ```sh
+  # asana.env — holds a secret reference, not the token
+  ASANA_PAT=op://Private/Asana/token
+  ```
+  ```sh
+  op run --env-file=asana.env -- aslan whoami
+  ```
 
-```sh
-# asana.env — holds a secret reference, not the token
-ASANA_PAT=op://Private/Asana/token
-```
-```sh
-op run --env-file=asana.env -- aslan whoami
-```
-
-Resolution order: `$ASANA_PAT` first, then `$ASANA_PAT_CMD`. The token is
-never written to disk by aslan.
+`$ASANA_PAT_CMD` is split like a shell command line but run without a shell,
+so aslan expands no `$VARS` or globs inside it. Write literal values.
 
 Remember that plain-text tokens on the filesystem are bad for your health.
 
-## Install
-
-```sh
-ln -sfn "$(pwd)/aslan.py" ~/.local/bin/aslan
-aslan whoami
-```
-
 ## Configure
 
-Set your workspace once in your shell (required for `my-tasks`, `search`,
-`digest`, workspace-wide `tags`, and resolving a tag name). It's a global flag
-too — `--workspace <gid>` before the subcommand:
+Set your workspace once in your shell. Most commands need it: anything that
+lists or searches across the workspace (`my-tasks`, `search`, `digest`,
+`projects`, `users`, `tags`, `fields`), creating a top-level task, creating a
+tag, and resolving any name to a gid. Only reads and writes on a task you
+already have the gid for work without it. `aslan whoami` lists your workspaces.
+It's a global flag too: `--workspace <gid>` before the subcommand.
 
 ```sh
 export ASANA_WORKSPACE=<your-workspace-gid>
 ```
 
-| Var                | Default | Meaning                                                        |
-|--------------------|---------|----------------------------------------------------------------|
-| `ASANA_PAT`        | (unset) | token; populate securely at runtime (see Auth)                 |
-| `ASANA_PAT_CMD`    | (unset) | command that prints the token to stdout, used if `ASANA_PAT` is unset |
-| `ASANA_WORKSPACE`  | (unset) | workspace gid; required for `my-tasks` / `search` / `digest` / workspace tags |
-| `ASANA_USER`       | `me`    | task owner for `my-tasks` / `digest`                           |
-| `ASANA_GOAL_FIELD` | (unset) | custom-field name surfaced inline by `my-tasks` / `task`; off if unset |
+Environment variables:
+
+- `ASANA_PAT` — the token; populate it securely at runtime (see Auth).
+- `ASANA_PAT_CMD` — command that prints the token to stdout; used if
+  `ASANA_PAT` is unset.
+- `ASANA_WORKSPACE` — workspace gid; see above for which commands need it.
+- `ASANA_USER` — what `me` means everywhere (`my-tasks`, `digest`,
+  `--assignee me`, `add-collaborator me`); default `me`, the token owner.
+- `ASANA_GOAL_FIELD` — name of one custom field to treat as your "goal" field
+  (a team OKR or quarter-goal field, say): shown inline by `my-tasks` and
+  `task`, and set by option name with `--goal`. Off if unset.
 
 ## Usage
 
 ```sh
-aslan whoami                      # token owner (name, gid, email)
+aslan whoami                      # token owner (name, gid, email) + your workspaces
 aslan my-tasks                    # tasks assigned to me
 aslan my-tasks --open             # incomplete only
 aslan task <gid>                  # one task's detail (+ collaborators)
@@ -79,14 +156,14 @@ aslan subtask <parent-gid> "name" # create a subtask under a parent
 aslan create "name" --dry-run     # print the request body, send nothing
 aslan create "name" --notes "<body><h2>Hi</h2></body>"  # rich-text description
 aslan create "name" --field <field-gid>:<value>      # set a custom field
-aslan create "name" --goal "Lead the Category"       # set the goal field by name
+aslan create "name" --goal "Q3 launch"               # set the goal field by name
 aslan subtasks <gid>              # list a task's subtasks
 aslan set <gid> --name "new" --assignee me --due 2026-07-20   # edit an existing task
 aslan set <gid> --assignee ""     # clear a field ("" unassigns; --due "" clears due)
 aslan set <gid> --goal "Campaigns"                   # set the goal field on a task
 aslan delete <gid> --yes          # delete a task (--yes required; --dry-run to preview)
-aslan add-project <gid> <proj>    # add a task to a project
-aslan remove-project <gid> <proj> # remove a task from a project
+aslan add-project <gid> <project-gid>     # add a task to a project
+aslan remove-project <gid> <project-gid>  # remove a task from a project
 aslan tag <gid> <tag>              # add an existing tag by gid or name
 aslan tag <gid> "new tag" --create # create a missing workspace tag, then add it
 aslan untag <gid> <tag>            # remove a tag by gid or name
@@ -99,11 +176,12 @@ aslan comments <gid>              # read a task's comments (--all for system eve
 aslan due <gid> 2026-07-01        # set due date (YYYY-MM-DD)
 aslan search "query"              # typeahead task search
 
-# Resolve names to gids (creates need gids for --project/--assignee/--field):
+# Resolve names to gids. --assignee, --project, tags, and collaborators accept
+# names; --field, --parent, add-project, and remove-project take gids only:
 aslan projects                    # list projects (name -> gid); "query" to filter
 aslan tags                        # list workspace tags; "query" uses typeahead
 aslan tags --task <gid>           # list one task's tags (no workspace needed)
-aslan users "patrick"             # find users (name -> gid, email)
+aslan users "dana"                # find users (name -> gid, email)
 aslan fields                      # workspace custom fields + enum options (+ gids)
 aslan fields <project-gid>        # custom fields attached to a project
 
@@ -117,8 +195,8 @@ These write commands (`create`, `subtask`, `set`, `delete`, `add-project`,
 `remove-project`, `tag`, `untag`, `add-collaborator`, `remove-collaborator`)
 take `--dry-run` to print what they would send without touching Asana.
 `--dry-run` is fully offline (no network) except when it has to resolve a name
-to a gid — `--goal` reads the field definitions, and a user or tag name costs
-resolution reads. Those are reads; a dry-run never writes. Normally the preview
+to a gid — `--goal` reads the field definitions, and a user, project, or tag
+name costs resolution reads. Those are reads; a dry-run never writes. Normally the preview
 is the exact final request. The exception is `tag NAME --create --dry-run` when
 the name is missing: Asana has not allocated a gid yet, so the preview shows the
 exact tag-creation request followed by a dependent `addTag` request whose tag is
@@ -131,6 +209,10 @@ Stdlib `unittest`, no network or token needed:
 ```sh
 python3 -m unittest discover -s tests
 ```
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
 
 ## Notes
 
@@ -157,7 +239,7 @@ python3 -m unittest discover -s tests
 - **Attaching vs. updating a custom field:** Asana lets you *update* a custom
   field a task already carries, but the API won't *attach* a workspace field to
   a task that lacks it. So `--goal`/`--field` work when the task already has the
-  field (e.g. mirroring status on tasks the sheet already tagged), but setting a
+  field (e.g. updating the goal on a task created in the Asana UI), but setting a
   goal on a brand-new bare task returns HTTP 400 ("is not on given object");
   aslan turns that into a hint. Attach the field once in the Asana UI (or via a
   project that includes it), then aslan can set it. `create`/`subtask` succeed
@@ -165,42 +247,19 @@ python3 -m unittest discover -s tests
 - `set` edits an existing task in one PUT. It uses presence, not truthiness, so
   you can explicitly clear: `--assignee ""` unassigns, `--due ""` clears the due
   date, `--notes ""` empties the description. `--name` can't be empty.
-- `--notes` takes one value in either shape, so a caller never has to pick a
-  flag. Plain text is escaped and sent as rich text — it lands byte-identical
-  (only CRLF collapses to LF). A value wrapped in a single `<body>...</body>`
-  element is treated as markup you own, so links, lists, and emphasis render.
-  Works on `create`, `subtask`, and `set`; `--notes ""` still empties it.
-- Asana's rich-text subset is small, and it rejects everything else with a bare
-  "XML is invalid" that never names the tag — so aslan checks locally and does,
-  before anything is sent. Supported: `<h1>`–`<h3>`, `<strong>`/`<b>`,
-  `<em>`/`<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<blockquote>`,
-  `<ul>`/`<ol>`/`<li>`, `<a>`, `<hr>`, `<span>`, `<table>`/`<tr>`/`<td>`.
-  Mis-nested, unclosed, and orphaned tags are caught too, since Asana answers
-  those with the same opaque error.
-- aslan validates markup but never rewrites it — what you pass is what Asana
-  gets, byte for byte, including whitespace, entities and void-tag spelling.
-  Anything it can't pass through safely is an error naming the fix, never a
-  silent edit: comments, CDATA, processing instructions, `<!DOCTYPE>`,
-  duplicate or valueless attributes, and a bare `<` in text are all rejected,
-  because Asana rejects them too. A bare `&` is fine — Asana escapes it itself.
-- The check is a fast local filter for the mistakes callers actually make, not
-  a full XML validator. It's built on stdlib `HTMLParser`, which quietly repairs
-  some malformed syntax (`</b bogus>`, unquoted attribute values), so a few
-  exotic shapes still reach Asana and come back with its own error. Matching XML
-  exactly would mean writing a parser, which is more than a task CLI should own.
-- In particular `<p>` and `<br>` are rejected, not converted: Asana has no
-  paragraph tag (a paragraph is a literal blank line), and it inserts its own
-  breaks around headings, lists and quotes — and not uniformly, a list is
-  indented with no break before it while a heading breaks on both sides. So
-  converting `<p>` correctly would mean modelling Asana's renderer. That's a
-  document converter, not an Asana client.
-- `task --json` returns `html_notes` alongside `notes`, so a description can be
-  read back in the shape `--notes` writes it.
-- `--html-notes` still works as a deprecated alias for `--notes` so existing
-  scripts keep running. It's kept off `--help` — a caller reading the help
-  should see one way to write a description — and passing both flags is an
-  error rather than a silent pick. It warns on stderr, leaving stdout clean for
-  `--json`.
+- `--notes` sets the description on `create`, `subtask`, and `set`. Plain text
+  is sent as-is (aslan escapes it). A value wrapped in a single
+  `<body>...</body>` is treated as Asana rich text, so links, lists, and
+  emphasis render. aslan checks the markup locally before sending and names the
+  offending tag, where Asana itself only answers "XML is invalid". Supported:
+  `<h1>`–`<h3>`, `<strong>`/`<b>`, `<em>`/`<i>`, `<u>`, `<s>`, `<code>`,
+  `<pre>`, `<blockquote>`, `<ul>`/`<ol>`/`<li>`, `<a>`, `<hr>`, `<span>`,
+  `<table>`/`<tr>`/`<td>`. `<p>` and `<br>` are rejected, not converted, and
+  the error names the fix (a blank line between paragraphs, a literal newline
+  for a break). `task --json` returns `html_notes` so a description
+  reads back in the shape it was written; `--html-notes` is a hidden,
+  deprecated alias. Full rules and the reasoning behind them:
+  [docs/rich-text-notes.md](docs/rich-text-notes.md).
 - `delete` refuses to run without `--yes` (the task moves to Asana's trash).
 - `add-collaborator` / `remove-collaborator` manage a task's collaborators —
   what the API calls **followers** (`POST /tasks/{gid}/addFollowers`, and
@@ -223,14 +282,13 @@ python3 -m unittest discover -s tests
   atomic resolve-or-create operation, so two concurrent creators can still race
   and produce duplicate tags. aslan checks task access before it creates shared
   metadata, then attaches the returned gid with `addTag`.
-- `task` keeps its original seven summary lines, then shows collaborators,
+- `task` prints seven summary lines, then shows collaborators,
   direct project memberships paired with their sections, tags, and finally
   notes. Its JSON form passes through the raw `projects`, `memberships`, and
-  `tags` arrays. The expanded task read needs `tasks:read`; tag reads need
-  `tags:read`; complete project/section topology also needs `projects:read` and
-  `project_sections:read`. Tag creation needs `tags:write`, while `tag`/`untag`
-  task mutations need `tasks:write`. aslan does not infer membership from a
-  permalink or fall back to incomplete topology when those scopes are absent.
+  `tags` arrays. A PAT carries your full Asana permissions; if you swap in a
+  scoped OAuth token instead, the expanded task read needs `tasks:read`,
+  `tags:read`, `projects:read`, and `project_sections:read`, and tag creation
+  needs `tags:write`.
 - `projects`, `tags`, `users`, and `fields` exist so an agent can resolve human
   names to the gids that writes need for projects, tags, assignees, and fields.
 - `my-tasks` surfaces the custom field named by `ASANA_GOAL_FIELD` inline when
